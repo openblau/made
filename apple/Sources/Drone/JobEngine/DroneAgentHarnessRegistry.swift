@@ -920,6 +920,13 @@ protocol DroneAgentTmuxControlling: Sendable {
     func sendInput(_ data: Data, target: DroneAgentTmuxTarget, environment: [String: String]) throws
     func interrupt(target: DroneAgentTmuxTarget, environment: [String: String]) throws
     func terminate(target: DroneAgentTmuxTarget, environment: [String: String]) throws
+    func startPipePane(target: DroneAgentTmuxTarget, fifoPath: String, environment: [String: String]) throws -> Bool
+    func stopPipePane(target: DroneAgentTmuxTarget, environment: [String: String]) throws
+}
+
+extension DroneAgentTmuxControlling {
+    func startPipePane(target _: DroneAgentTmuxTarget, fifoPath _: String, environment _: [String: String]) throws -> Bool { false }
+    func stopPipePane(target _: DroneAgentTmuxTarget, environment _: [String: String]) throws {}
 }
 
 /// Production detached `tmux` runner reusing `DroneTmux` conventions
@@ -1070,7 +1077,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         if let socketPath = target.socketPath { try? FileManager.default.removeItem(atPath: socketPath) }
     }
 
-    private func run(arguments: [String], environment: [String: String], outputLimit: Int) throws -> CommandOutput {
+    func run(arguments: [String], environment: [String: String], outputLimit: Int) throws -> CommandOutput {
         let outPipe = try Self.makePipe()
         let errPipe: (read: Int32, write: Int32)
         do { errPipe = try Self.makePipe() } catch { _ = Darwin.close(outPipe.read); _ = Darwin.close(outPipe.write); throw error }
@@ -1247,6 +1254,8 @@ actor DroneAgentSessionManager {
     var sessions: [String: SessionRecord] = [:]
     var statusSink: (@Sendable (String, UUID, DroneProgramStatusSnapshot) async -> Void)?
     var nativeSessions: [String: DroneAgentNativePTYSession] = [:]
+    var pipeSessions: [String: DroneAgentTmuxPipeSession] = [:]
+    var idleFlushTasks: [String: Task<Void, Never>] = [:]
     var outputWaiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
     var exitWaiters: [String: [UUID: CheckedContinuation<DroneAgentSessionState?, Never>]] = [:]
     private var launchingJobIDs = Set<String>()
@@ -1353,7 +1362,11 @@ actor DroneAgentSessionManager {
             finishedAt: nil, scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: lease.maxOutputBytes),
             streamingScrubber: scrubberRegistry?.makeStreamingSession(), resumeVerifier: resumeVerifier, resumeSessionID: registration?.session, resumeRegistration: registration, quotaReleased: false
         )
-        if let nativePTY { attachNativePTY(nativePTY, to: request.jobId, deadlineSeconds: lease.maxDurationSeconds) }
+        if let nativePTY {
+            attachNativePTY(nativePTY, to: request.jobId, deadlineSeconds: lease.maxDurationSeconds)
+        } else if tmux != nil {
+            await attachTmuxPipePaneIfSupported(jobId: request.jobId, deadlineSeconds: lease.maxDurationSeconds)
+        }
         evictOldestFinishedIfNeeded(); return snap
     }
 
@@ -1398,7 +1411,9 @@ actor DroneAgentSessionManager {
     func close(jobId: String, controllerID: UUID) async throws {
         let record = try ownedSession(jobId: jobId, controllerID: controllerID)
         sessions.removeValue(forKey: jobId); refreshTasks.removeValue(forKey: jobId)
+        cancelAgentIdleFlush(for: jobId)
         if let tmuxBackend = tmux {
+            await closeTmuxPipeSession(jobId: jobId, tmuxBackend: tmuxBackend, target: record.snapshot.tmuxTarget, environment: record.controlEnvironment)
             let (target, env) = (record.snapshot.tmuxTarget, record.controlEnvironment)
             await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
         } else { await closeNativeSession(jobId: jobId) }
@@ -1474,13 +1489,9 @@ actor DroneAgentSessionManager {
             else { throw DroneAgentHarnessError.invalidResolvedSecret(envName) }
         }
     }
-    static func baseControlEnvironment(requested: [String: String]) -> [String: String] {
-        DroneEnvironmentPolicy.sanitizedBaseEnvironment(requested: requested, includeTerm: true)
-    }
+    static func baseControlEnvironment(requested: [String: String]) -> [String: String] { DroneEnvironmentPolicy.sanitizedBaseEnvironment(requested: requested, includeTerm: true) }
     private static func isValidSocketPrefix(_ prefix: String) -> Bool {
         let bytes = Array(prefix.utf8)
-        return (1 ... 32).contains(bytes.count) && bytes.allSatisfy {
-            (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0) || $0 == 45 || $0 == 95
-        }
+        return (1 ... 32).contains(bytes.count) && bytes.allSatisfy { (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0) || $0 == 45 || $0 == 95 }
     }
 }

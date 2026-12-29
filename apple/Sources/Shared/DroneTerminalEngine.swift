@@ -1,6 +1,13 @@
 #if os(macOS)
 import Foundation
 
+/// Optional capability for pre-buffer output transforms that buffer partial lines
+/// and can flush prefix-safe interactive prompts after an idle interval (~25 ms).
+protocol DroneTerminalIdleFlushable: Sendable {
+    var hasPendingData: Bool { get }
+    func flushIdleSafePartial() -> Data
+}
+
 actor DroneTerminalEngine: DroneTerminalServicing {
     private let configuration: DroneTerminalConfiguration
     private let releaseDirectory: URL?
@@ -20,6 +27,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     private var sessions: [DroneSessionID: Session] = [:]
     private var creates: [CreateRecord] = []
     private var outputWaiters: [DroneSessionID: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    private var idleFlushTasks: [DroneSessionID: Task<Void, Never>] = [:]
     private var catalogRevision: UInt64 = 0
     private var debouncedPersistTask: Task<Void, Never>?
     private var isShutDown = false
@@ -103,15 +111,11 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         creates = catalog.creates
     }
 
-    func create(
-        _ body: DroneCreateBody,
-        pairingID: UUID,
-        idempotencyKey: String
-    ) async throws -> DroneTerminalSnapshot {
+    func create(_ body: DroneCreateBody, pairingID: UUID, idempotencyKey: String) async throws -> DroneTerminalSnapshot {
         try await create(body, pairingID: pairingID, idempotencyKey: idempotencyKey, localLaunch: nil)
     }
 
-    func create(_ body: DroneCreateBody, pairingID: UUID, idempotencyKey: String, localLaunch: DroneLocalPTYLaunch?) async throws -> DroneTerminalSnapshot {
+    func create(_ body: DroneCreateBody, pairingID: UUID, idempotencyKey: String, localLaunch: DroneLocalPTYLaunch?, outputTransform: (any DroneTerminalOutputTransforming)? = nil) async throws -> DroneTerminalSnapshot {
         let request = DroneEnvelope(
             kind: .create,
             requestID: UUID(),
@@ -170,12 +174,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             backendMode: localLaunch == nil ? backendMode : .rawPTY,
             localLaunchFingerprint: localLaunch?.fingerprint, keepOpen: localLaunch?.keepOpen
         )
-        let session = Session(
-            record: record,
-            configuration: configuration,
-            recovered: false,
-            outputTap: outputTapFactory?(sessionID)
-        )
+        let resolvedTap: (any DronePTYOutputTap)? = outputTransform.map { DroneTerminalOutputTransformTap(transform: $0) } ?? outputTapFactory?(sessionID)
+        let session = Session(record: record, configuration: configuration, recovered: false, outputTap: resolvedTap)
         if localLaunch == nil, let resume = prepareResume(sessionID, directory: directory, environment: &environment) {
             (session.resumeVerifier, session.resumeRegistration) = resume
         }
@@ -233,12 +233,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         return snapshot(session)
     }
 
-    func attach(
-        _ sessionID: DroneSessionID,
-        pairingID: UUID,
-        connectionID: UUID,
-        after cursor: DroneTerminalCursor
-    ) async throws -> DroneTerminalSnapshot {
+    func attach(_ sessionID: DroneSessionID, pairingID: UUID, connectionID: UUID, after cursor: DroneTerminalCursor) async throws -> DroneTerminalSnapshot {
         let session = try liveSession(sessionID, pairingID: pairingID)
         guard !session.requiresResynchronization else { throw DroneTerminalError.outputGap }
         _ = try session.buffer.replay(after: cursor)
@@ -259,13 +254,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         return snapshot(current)
     }
 
-    func resynchronize(
-        _ sessionID: DroneSessionID,
-        pairingID: UUID,
-        connectionID: UUID
-    ) async throws -> DroneTerminalSnapshot {
+    func resynchronize(_ sessionID: DroneSessionID, pairingID: UUID, connectionID: UUID) async throws -> DroneTerminalSnapshot {
         let session = try liveSession(sessionID, pairingID: pairingID)
         try setAttachment(session, pairingID: pairingID, connectionID: connectionID)
+        cancelIdleFlush(for: sessionID)
         cancelIdleCompaction(for: session)
         let wasRecovered = session.requiresResynchronization
         try await startPTYIfNeeded(for: session, isRecovery: wasRecovered)
@@ -307,17 +299,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         return snapshot(current)
     }
 
-    func input(
-        _ data: Data,
-        sessionID: DroneSessionID,
-        pairingID: UUID,
-        connectionID: UUID
-    ) throws {
-        let session = try attachedSession(
-            sessionID,
-            pairingID: pairingID,
-            connectionID: connectionID
-        )
+    func input(_ data: Data, sessionID: DroneSessionID, pairingID: UUID, connectionID: UUID) throws {
+        let session = try attachedSession(sessionID, pairingID: pairingID, connectionID: connectionID)
         guard !data.isEmpty, data.count <= configuration.maximumInputBytes else {
             throw DroneTerminalError.malformedInput
         }
@@ -940,6 +923,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             try appendPreBuffered(transformed, to: session)
         }
         if isFinal {
+            cancelIdleFlush(for: sessionID)
             if let tail = session.outputTap?.finishOutput(sessionID: sessionID), !tail.isEmpty {
                 try appendPreBuffered(tail, to: session)
             }
@@ -947,6 +931,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             session.record.cursor = session.buffer.endCursor
             session.record.exited = true
             wakeOutputWaiters(for: sessionID)
+        } else {
+            scheduleIdleFlushIfNeeded(for: session)
         }
     }
 
@@ -992,10 +978,35 @@ private extension DroneTerminalEngine {
     }
 
     private func stopPTYStream(for session: Session) {
-        session.deadlineTask?.cancel()
-        session.deadlineTask = nil
-        session.streamTask?.cancel()
-        session.streamTask = nil
+        cancelIdleFlush(for: session.record.sessionID)
+        session.deadlineTask?.cancel(); session.deadlineTask = nil
+        session.streamTask?.cancel(); session.streamTask = nil
+    }
+
+    private func idleFlushable(for session: Session) -> (any DroneTerminalIdleFlushable)? {
+        (session.outputTap as? DroneTerminalIdleFlushable)
+            ?? ((session.outputTap as? DroneTerminalOutputTransformTap)?.transform as? DroneTerminalIdleFlushable)
+    }
+
+    private func cancelIdleFlush(for sessionID: DroneSessionID) { idleFlushTasks.removeValue(forKey: sessionID)?.cancel() }
+
+    private func scheduleIdleFlushIfNeeded(for session: Session) {
+        let id = session.record.sessionID
+        cancelIdleFlush(for: id)
+        guard let flushable = idleFlushable(for: session), flushable.hasPendingData else { return }
+        idleFlushTasks[id] = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
+            await self?.performIdleFlush(sessionID: id)
+        }
+    }
+
+    private func performIdleFlush(sessionID: DroneSessionID) {
+        idleFlushTasks.removeValue(forKey: sessionID)
+        guard let session = sessions[sessionID], session.record.closedAt == nil, !session.record.exited,
+              let flushed = idleFlushable(for: session)?.flushIdleSafePartial(), !flushed.isEmpty else { return }
+        do { try appendPreBuffered(flushed, to: session) } catch {
+            if session.attachment != nil { session.pty?.pauseReading(); session.isBackpressured = true }
+        }
     }
 
     private func publishStatus(_ session: Session, previous: UInt64) {
@@ -1047,6 +1058,7 @@ private extension DroneTerminalEngine {
                 session.record.lastOutputTimestamp = Date().timeIntervalSince1970
                 updateBackpressure(session)
             }
+            scheduleIdleFlushIfNeeded(for: session)
         } catch {
             if session.attachment != nil {
                 source.pauseReading()
@@ -1092,6 +1104,7 @@ private extension DroneTerminalEngine {
             session.deadlineTask = nil
             if session.record.keepOpen != true { session.record.closedAt = Date() }
         }
+        cancelIdleFlush(for: sessionID)
         cancelIdleCompaction(for: session)
         let previous = session.statuses.revision
         session.statuses.processEnded()

@@ -1,8 +1,204 @@
 #if os(macOS)
+import Darwin
 import Foundation
 
 struct DroneAgentScrollbackReadResult: Equatable, Sendable {
     let chunk: DroneAgentScrollbackChunk; let snapshot: DroneAgentSessionSnapshot
+}
+
+extension DroneAgentTmuxRunner {
+    static func pipePaneArguments(target: DroneAgentTmuxTarget, fifoPath: String) throws -> [String] {
+        guard isSafePipePath(fifoPath) else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+        return target.baseArguments + ["pipe-pane", "-o", "-t", target.sessionName, "exec /bin/cat > '\(fifoPath)'"]
+    }
+
+    static func isSafePipePath(_ path: String) -> Bool {
+        let bytes = Array(path.utf8)
+        guard path.hasPrefix("/"), (2 ... 512).contains(bytes.count), !path.contains("..") else { return false }
+        return bytes.allSatisfy {
+            (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0)
+                || $0 == 47 || $0 == 46 || $0 == 45 || $0 == 95 || $0 == 43
+        }
+    }
+
+    func startPipePane(target: DroneAgentTmuxTarget, fifoPath: String, environment: [String: String]) throws -> Bool {
+        var info = stat()
+        guard lstat(fifoPath, &info) == 0, (info.st_mode & S_IFMT) == S_IFIFO,
+              info.st_uid == getuid(), (info.st_mode & 0o777) == 0o600 else { return false }
+        let args = try Self.pipePaneArguments(target: target, fifoPath: fifoPath)
+        return (try run(arguments: args, environment: environment, outputLimit: 8 * 1_024)).status == 0
+    }
+
+    func stopPipePane(target: DroneAgentTmuxTarget, environment: [String: String]) throws {
+        _ = try? run(arguments: target.baseArguments + ["pipe-pane", "-t", target.sessionName], environment: environment, outputLimit: 8 * 1_024)
+    }
+}
+
+/// Event-driven legacy `tmux pipe-pane -o` reader backed by a private `0o700`
+/// directory + `0o600` FIFO watched via `DispatchSourceRead` (single reusable
+/// 64 KiB read buffer) and `EVFILT_PROC` (`NOTE_EXIT`) on the pane PID.
+/// Eliminates 150 ms `capture-pane` / `display-message` polling while idle.
+final class DroneAgentTmuxPipeSession: @unchecked Sendable {
+    let directoryURL: URL
+    let fifoPath: String
+    let outputStream: AsyncStream<Data>
+
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private let readFD: Int32
+    private var keepAliveWriteFD: Int32
+    private let readSource: DispatchSourceRead
+    private var processSource: DispatchSourceProcess?
+    private let continuation: AsyncStream<Data>.Continuation
+    private var readBuffer: [UInt8] = []
+    private var closed = false
+    private(set) var receivedAnyBytes = false
+
+    var streamTask: Task<Void, Never>?
+    var deadlineTask: Task<Void, Never>?
+
+    init() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blau-tmux-pipe-\(UUID().uuidString)", isDirectory: true)
+        guard Darwin.mkdir(dir.path, 0o700) == 0 else {
+            throw DroneAgentHarnessError.unsafeConfigurationFile
+        }
+        let fifo = dir.appendingPathComponent("pane.fifo").path
+        guard DroneAgentTmuxRunner.isSafePipePath(fifo), Darwin.mkfifo(fifo, 0o600) == 0 else {
+            _ = Darwin.rmdir(dir.path)
+            throw DroneAgentHarnessError.unsafeConfigurationFile
+        }
+        let rfd = Darwin.open(fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard rfd >= 0 else {
+            _ = Darwin.unlink(fifo); _ = Darwin.rmdir(dir.path)
+            throw DroneAgentHarnessError.unsafeConfigurationFile
+        }
+        let wfd = Darwin.open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+        guard wfd >= 0 else {
+            _ = Darwin.close(rfd); _ = Darwin.unlink(fifo); _ = Darwin.rmdir(dir.path)
+            throw DroneAgentHarnessError.unsafeConfigurationFile
+        }
+
+        var captured: AsyncStream<Data>.Continuation?
+        let stream = AsyncStream<Data> { captured = $0 }
+        guard let continuation = captured else {
+            _ = Darwin.close(wfd); _ = Darwin.close(rfd); _ = Darwin.unlink(fifo); _ = Darwin.rmdir(dir.path)
+            throw DroneAgentHarnessError.unsafeConfigurationFile
+        }
+
+        self.directoryURL = dir
+        self.fifoPath = fifo
+        self.outputStream = stream
+        self.continuation = continuation
+        self.readFD = rfd
+        self.keepAliveWriteFD = wfd
+        let q = DispatchQueue(label: "app.blau.drone.tmux-pipe.\(UUID().uuidString.prefix(8))")
+        self.queue = q
+        let source = DispatchSource.makeReadSource(fileDescriptor: rfd, queue: q)
+        self.readSource = source
+        source.setCancelHandler { Darwin.close(rfd) }
+        source.setEventHandler { [weak self] in self?.drainFIFOOnQueue() }
+        source.resume()
+    }
+
+    deinit {
+        close()
+    }
+
+    func watchPaneExit(pid: pid_t, onExit: @escaping @Sendable () -> Void) {
+        guard pid > 1 else { return }
+        let proc = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+        proc.setEventHandler { [weak self] in
+            self?.handlePaneExitOnQueue(onExit: onExit)
+        }
+        let installed: Bool = lock.withLock {
+            guard !closed, processSource == nil else { return false }
+            processSource = proc
+            return true
+        }
+        if installed {
+            proc.resume()
+            // Guard against the pane exiting between paneStatus and kqueue attach.
+            queue.async { [weak self] in
+                if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
+                    self?.handlePaneExitOnQueue(onExit: onExit)
+                }
+            }
+        } else {
+            proc.cancel()
+        }
+    }
+
+    func cancelTasks() {
+        streamTask?.cancel(); streamTask = nil
+        deadlineTask?.cancel(); deadlineTask = nil
+    }
+
+    func close() {
+        let (shouldClose, wfd, proc): (Bool, Int32, DispatchSourceProcess?) = lock.withLock {
+            guard !closed else { return (false, -1, nil) }
+            closed = true
+            let w = keepAliveWriteFD; keepAliveWriteFD = -1
+            let p = processSource; processSource = nil
+            return (true, w, p)
+        }
+        guard shouldClose else { return }
+        proc?.cancel()
+        readSource.cancel()
+        if wfd >= 0 { _ = Darwin.close(wfd) }
+        continuation.finish()
+        _ = Darwin.unlink(fifoPath)
+        _ = Darwin.rmdir(directoryURL.path)
+    }
+
+    private func handlePaneExitOnQueue(onExit: @escaping @Sendable () -> Void) {
+        let proc: DispatchSourceProcess? = lock.withLock {
+            let p = processSource; processSource = nil; return p
+        }
+        guard let proc else { return }
+        proc.cancel()
+        // Allow `cat` a brief 25 ms window to flush residual pane bytes through the FIFO.
+        queue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+            self?.drainFIFOOnQueue()
+            onExit()
+        }
+    }
+
+    private func drainFIFOOnQueue() {
+        let maxChunk = DroneLimits.maxOutputChunkBytes
+        if readBuffer.count < maxChunk { readBuffer = [UInt8](repeating: 0, count: maxChunk) }
+        while true {
+            guard !lock.withLock({ closed }) else { return }
+            var total = 0
+            var hitEOF = false
+            readBuffer.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while total < maxChunk {
+                    let n = Darwin.read(readFD, base.advanced(by: total), maxChunk - total)
+                    if n > 0 {
+                        total += n
+                    } else if n == 0 {
+                        hitEOF = true; break
+                    } else if errno == EINTR {
+                        continue
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    } else {
+                        hitEOF = true; break
+                    }
+                }
+            }
+            if total > 0 {
+                let data = readBuffer.withUnsafeBytes { raw -> Data in
+                    guard let base = raw.baseAddress else { return Data() }
+                    return Data(bytes: base, count: total)
+                }
+                lock.withLock { receivedAnyBytes = true }
+                continuation.yield(data)
+            }
+            if total < maxChunk || hitEOF { break }
+        }
+    }
 }
 
 /// Per-session live native raw-PTY handle owned by `DroneAgentSessionManager`
@@ -120,8 +316,16 @@ extension DroneAgentSessionManager {
         }
     }
 
+    /// Returns `true` when this job streams output & exit notifications event-driven
+    /// (native raw-PTY OR legacy `tmux pipe-pane -o` + `EVFILT_PROC`), incurring
+    /// 0 `capture-pane` spawns/sec while idle.
+    func usesEventDrivenStream(jobId: String) -> Bool {
+        tmux == nil || pipeSessions[jobId] != nil
+    }
+
     /// Event-driven wait for new scrubbed output past `afterByteOffset` or session exit.
-    /// Parks on a cancellation-safe continuation with zero 100ms polling on native raw-PTY.
+    /// Parks on a cancellation-safe continuation with zero 100ms polling on native raw-PTY
+    /// and legacy `tmux pipe-pane` sessions.
     func waitForOutput(
         jobId: String,
         controllerID: UUID,
@@ -131,7 +335,7 @@ extension DroneAgentSessionManager {
         if record.snapshot.cursor.byteOffset > afterByteOffset || record.snapshot.state != .running {
             return
         }
-        if usesPollingBackend {
+        if usesPollingBackend && pipeSessions[jobId] == nil {
             try await Task.sleep(for: .milliseconds(100))
             return
         }
@@ -245,6 +449,7 @@ extension DroneAgentSessionManager {
         let accepted = record.scrollback.append(scrubbed, isFinal: false)
         record.syncSnapshotFromBuffer()
         sessions[jobId] = record
+        scheduleAgentIdleFlushIfNeeded(jobId: jobId)
         if !accepted.isEmpty {
             wakeAgentOutputWaiters(for: jobId)
             _ = try? await quotaGate.consumeOutputBytes(accepted.count, for: jobId)
@@ -256,6 +461,7 @@ extension DroneAgentSessionManager {
               record.snapshot.state == .running,
               nativeSessions[jobId]?.pty === source
         else { return }
+        cancelAgentIdleFlush(for: jobId)
         if let streaming = record.streamingScrubber {
             let tail = streaming.finish()
             _ = record.scrollback.append(tail, isFinal: true)
@@ -288,6 +494,7 @@ extension DroneAgentSessionManager {
         terminalState: DroneAgentSessionState
     ) async {
         guard var record = sessions[jobId], record.snapshot.state == .running else { return }
+        cancelAgentIdleFlush(for: jobId)
         let host = nativeSessions.removeValue(forKey: jobId)
         host?.cancelTasks()
         if let streaming = record.streamingScrubber {
@@ -314,6 +521,7 @@ extension DroneAgentSessionManager {
     }
 
     func closeNativeSession(jobId: String) async {
+        cancelAgentIdleFlush(for: jobId)
         let host = nativeSessions.removeValue(forKey: jobId)
         host?.cancelTasks()
         wakeAgentOutputWaiters(for: jobId)
@@ -324,6 +532,14 @@ extension DroneAgentSessionManager {
     }
 
     func shutdownNativeSessions() async {
+        for task in idleFlushTasks.values { task.cancel() }
+        idleFlushTasks.removeAll()
+        let pipes = Array(pipeSessions.values)
+        pipeSessions.removeAll()
+        for pipe in pipes {
+            pipe.cancelTasks()
+            pipe.close()
+        }
         let hosts = Array(nativeSessions.values)
         nativeSessions.removeAll()
         for host in hosts {
@@ -377,6 +593,201 @@ extension DroneAgentSessionManager {
         continuation?.resume(returning: nil)
     }
 
+    func cancelAgentIdleFlush(for jobId: String) {
+        idleFlushTasks.removeValue(forKey: jobId)?.cancel()
+    }
+
+    private func scheduleAgentIdleFlushIfNeeded(jobId: String) {
+        cancelAgentIdleFlush(for: jobId)
+        guard let streaming = sessions[jobId]?.streamingScrubber, streaming.hasPendingData else { return }
+        idleFlushTasks[jobId] = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
+            await self?.performAgentIdleFlush(jobId: jobId)
+        }
+    }
+
+    private func performAgentIdleFlush(jobId: String) async {
+        idleFlushTasks.removeValue(forKey: jobId)
+        guard var record = sessions[jobId], record.snapshot.state == .running,
+              let flushed = record.streamingScrubber?.flushIdleSafePartial(), !flushed.isEmpty
+        else { return }
+        let accepted = record.scrollback.append(flushed, isFinal: false)
+        record.syncSnapshotFromBuffer()
+        sessions[jobId] = record
+        if !accepted.isEmpty {
+            wakeAgentOutputWaiters(for: jobId)
+            _ = try? await quotaGate.consumeOutputBytes(accepted.count, for: jobId)
+        }
+    }
+
+    // MARK: - Legacy Tmux `pipe-pane -o` Event-Driven Streaming
+
+    func attachTmuxPipePaneIfSupported(jobId: String, deadlineSeconds: TimeInterval) async {
+        guard let tmuxBackend = tmux, let record = sessions[jobId], record.snapshot.state == .running else { return }
+        guard let pipeSession = try? DroneAgentTmuxPipeSession() else { return }
+        let (target, env) = (record.snapshot.tmuxTarget, record.controlEnvironment)
+        let started = (try? await DroneProcessWorkerPool.io.runAsync {
+            try tmuxBackend.startPipePane(target: target, fifoPath: pipeSession.fifoPath, environment: env)
+        }) ?? false
+        guard started else {
+            pipeSession.close()
+            return
+        }
+        guard sessions[jobId]?.snapshot.state == .running else {
+            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: env) }
+            pipeSession.close()
+            return
+        }
+        let status = try? await DroneProcessWorkerPool.io.runAsync {
+            try tmuxBackend.paneStatus(target: target, environment: env)
+        }
+        guard let status else {
+            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: env) }
+            pipeSession.close()
+            return
+        }
+        guard status.isRunning else {
+            // Ultra-short command exited before pipe-pane hook settled; finalize once via capture fallback.
+            try? await Task.sleep(for: .milliseconds(20))
+            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: env) }
+            pipeSession.close()
+            await finalizeShortLivedTmuxSession(jobId: jobId, exitCode: status.exitCode)
+            return
+        }
+        guard let panePID = status.panePID, panePID > 1 else {
+            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: env) }
+            pipeSession.close()
+            return
+        }
+
+        pipeSession.streamTask = Task { [weak self] in
+            for await chunk in pipeSession.outputStream {
+                guard !Task.isCancelled, let self else { return }
+                await self.receiveTmuxPipeOutput(chunk, jobId: jobId, source: pipeSession)
+            }
+        }
+        if deadlineSeconds.isFinite, deadlineSeconds > 0 {
+            let clamped = min(deadlineSeconds, DroneLimits.maxAgentDurationSecondsCeiling)
+            pipeSession.deadlineTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(clamped))
+                guard !Task.isCancelled, let self else { return }
+                await self.enforceTmuxPipeDeadline(jobId: jobId)
+            }
+        }
+        pipeSessions[jobId] = pipeSession
+        pipeSession.watchPaneExit(pid: panePID) { [weak self] in
+            Task { await self?.handleTmuxPipePaneExit(jobId: jobId, source: pipeSession) }
+        }
+    }
+
+    func closeTmuxPipeSession(
+        jobId: String,
+        tmuxBackend: any DroneAgentTmuxControlling,
+        target: DroneAgentTmuxTarget,
+        environment: [String: String]
+    ) async {
+        guard let pipeSession = pipeSessions.removeValue(forKey: jobId) else { return }
+        pipeSession.cancelTasks()
+        await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: environment) }
+        pipeSession.close()
+        wakeAgentOutputWaiters(for: jobId)
+        wakeAgentExitWaiters(for: jobId, state: nil)
+    }
+
+    private func receiveTmuxPipeOutput(_ data: Data, jobId: String, source: DroneAgentTmuxPipeSession) async {
+        guard var record = sessions[jobId],
+              record.snapshot.state == .running,
+              pipeSessions[jobId] === source
+        else { return }
+        let scrubbed: Data
+        if let streaming = record.streamingScrubber {
+            scrubbed = data.isEmpty ? Data() : streaming.scrub(data)
+        } else if let outputScrubber, !data.isEmpty {
+            scrubbed = outputScrubber(data)
+        } else {
+            scrubbed = data
+        }
+        let accepted = record.scrollback.append(scrubbed, isFinal: false)
+        record.syncSnapshotFromBuffer()
+        sessions[jobId] = record
+        scheduleAgentIdleFlushIfNeeded(jobId: jobId)
+        if !accepted.isEmpty {
+            wakeAgentOutputWaiters(for: jobId)
+            _ = try? await quotaGate.consumeOutputBytes(accepted.count, for: jobId)
+        }
+    }
+
+    private func handleTmuxPipePaneExit(jobId: String, source: DroneAgentTmuxPipeSession) async {
+        guard let tmuxBackend = tmux,
+              let initial = sessions[jobId],
+              initial.snapshot.state == .running,
+              pipeSessions[jobId] === source
+        else { return }
+        cancelAgentIdleFlush(for: jobId)
+        let (target, env) = (initial.snapshot.tmuxTarget, initial.controlEnvironment)
+        let (preserveEsc, maxOutput) = (initial.preserveEscapeSequences, initial.scrollback.maxOutputBytes)
+        let pipeReceivedBytes = source.receivedAnyBytes
+        pipeSessions.removeValue(forKey: jobId)
+        source.cancelTasks()
+        await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: env) }
+        source.close()
+
+        let (pane, fallbackCapture) = await DroneProcessWorkerPool.io.runAsync { () -> (DroneAgentTmuxPaneStatus?, Data?) in
+            let p = try? tmuxBackend.paneStatus(target: target, environment: env)
+            let cap: Data? = pipeReceivedBytes ? nil : (try? tmuxBackend.captureScrollback(
+                target: target, environment: env, preserveEscapeSequences: preserveEsc, outputLimit: maxOutput
+            ))
+            return (p, cap)
+        }
+        guard var latest = sessions[jobId], latest.snapshot.state == .running else { return }
+        if let fallbackCapture {
+            _ = applyCapturedSnapshot(fallbackCapture, to: &latest, isFinal: true)
+        } else if let streaming = latest.streamingScrubber {
+            let tail = streaming.finish()
+            _ = latest.scrollback.append(tail, isFinal: true)
+        } else {
+            _ = latest.scrollback.append(Data(), isFinal: true)
+        }
+        latest.snapshot.state = .exited
+        latest.snapshot.exitCode = pane?.exitCode
+        latest.finishedAt = now()
+        latest.quotaReleased = true
+        latest.syncSnapshotFromBuffer()
+        sessions[jobId] = latest
+        wakeAgentOutputWaiters(for: jobId)
+        wakeAgentExitWaiters(for: jobId, state: .exited)
+        evictOldestFinishedIfNeeded()
+        _ = await quotaGate.release(jobId: jobId)
+    }
+
+    private func finalizeShortLivedTmuxSession(jobId: String, exitCode: Int32?) async {
+        guard let tmuxBackend = tmux, let initial = sessions[jobId], initial.snapshot.state == .running else { return }
+        let (target, env) = (initial.snapshot.tmuxTarget, initial.controlEnvironment)
+        let (preserveEsc, maxOutput) = (initial.preserveEscapeSequences, initial.scrollback.maxOutputBytes)
+        let captured = await DroneProcessWorkerPool.io.runAsync {
+            try? tmuxBackend.captureScrollback(target: target, environment: env, preserveEscapeSequences: preserveEsc, outputLimit: maxOutput)
+        }
+        guard var latest = sessions[jobId], latest.snapshot.state == .running else { return }
+        _ = applyCapturedSnapshot(captured, to: &latest, isFinal: true)
+        latest.snapshot.state = .exited
+        latest.snapshot.exitCode = exitCode
+        latest.finishedAt = now()
+        latest.quotaReleased = true
+        latest.syncSnapshotFromBuffer()
+        sessions[jobId] = latest
+        wakeAgentOutputWaiters(for: jobId)
+        wakeAgentExitWaiters(for: jobId, state: .exited)
+        evictOldestFinishedIfNeeded()
+        _ = await quotaGate.release(jobId: jobId)
+    }
+
+    private func enforceTmuxPipeDeadline(jobId: String) async {
+        guard let record = sessions[jobId], record.snapshot.state == .running else { return }
+        if now() >= record.snapshot.deadlineAt {
+            await finalizeRunningSession(jobId: jobId, terminalState: .timedOut, captureFinalOutput: false)
+        }
+    }
+
     // MARK: - Shared Finalization & Legacy Tmux Refresh
 
     @discardableResult
@@ -401,20 +812,37 @@ extension DroneAgentSessionManager {
             return
         }
         guard let initial = sessions[jobId], initial.snapshot.state == .running else { return }
+        cancelAgentIdleFlush(for: jobId)
         let (target, env) = (initial.snapshot.tmuxTarget, initial.controlEnvironment)
         let (preserveEsc, maxOutput) = (initial.preserveEscapeSequences, initial.scrollback.maxOutputBytes)
-        let captured: Data? = captureFinalOutput ? await DroneProcessWorkerPool.io.runAsync {
+        let activePipe = pipeSessions.removeValue(forKey: jobId)
+        activePipe?.cancelTasks()
+        if activePipe != nil {
+            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.stopPipePane(target: target, environment: env) }
+            activePipe?.close()
+        }
+        let needCapture = captureFinalOutput && (activePipe == nil || activePipe?.receivedAnyBytes == false)
+        let captured: Data? = needCapture ? await DroneProcessWorkerPool.io.runAsync {
             try? tmuxBackend.captureScrollback(target: target, environment: env, preserveEscapeSequences: preserveEsc, outputLimit: maxOutput)
         } : nil
         var shouldTerminate = false
         if var latest = sessions[jobId], latest.snapshot.state == .running {
-            _ = applyCapturedSnapshot(captured, to: &latest, isFinal: true)
+            if captured != nil || activePipe == nil {
+                _ = applyCapturedSnapshot(captured, to: &latest, isFinal: true)
+            } else if let streaming = latest.streamingScrubber {
+                let tail = streaming.finish()
+                _ = latest.scrollback.append(tail, isFinal: true)
+            } else {
+                _ = latest.scrollback.append(Data(), isFinal: true)
+            }
             latest.snapshot.state = terminalState
             latest.finishedAt = now()
             latest.quotaReleased = true
             latest.syncSnapshotFromBuffer()
             sessions[jobId] = latest
             shouldTerminate = true
+            wakeAgentOutputWaiters(for: jobId)
+            wakeAgentExitWaiters(for: jobId, state: terminalState)
             evictOldestFinishedIfNeeded()
         }
         if shouldTerminate {
@@ -424,7 +852,7 @@ extension DroneAgentSessionManager {
     }
 
     func refreshSession(jobId: String, controllerID: UUID) async throws {
-        guard tmux != nil else { return }
+        guard tmux != nil, pipeSessions[jobId] == nil else { return }
         guard try ownedSession(jobId: jobId, controllerID: controllerID).snapshot.state == .running else { return }
         if let inFlight = refreshTasks[jobId] { try await inFlight.value; return }
         let task = Task<Void, any Error> { try await performRefresh(jobId: jobId, controllerID: controllerID) }
@@ -491,10 +919,10 @@ final class DronePromptInput {
             try data.withUnsafeBytes { input in
                 var offset = 0
                 while offset < input.count {
-                    let count = Darwin.write(descriptor, input.baseAddress!.advanced(by: offset), input.count - offset)
-                    if count < 0 && errno == EINTR { continue }
-                    guard count > 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
-                    offset += count
+                    let written = Darwin.write(descriptor, input.baseAddress!.advanced(by: offset), input.count - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    guard written > 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+                    offset += written
                 }
             }
             guard lseek(descriptor, 0, SEEK_SET) == 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }

@@ -196,8 +196,7 @@ actor DroneWorkerService {
             backendMode: DroneTerminalBackendMode.fromEnvironment(),
             resumeHooks: resumeStore?.hooks(scrubbers: scrubbers, audit: onAudit),
             scrubStatusText: { scrubbers.snapshot().scrubber.scrubText($0) },
-            releaseDirectory: paths?.current,
-            outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
+            releaseDirectory: paths?.current
         )
         jobs = try DroneJobEngine(
             stateURL: sessionState.appendingPathComponent("jobs", isDirectory: true),
@@ -462,7 +461,7 @@ actor DroneWorkerService {
         }
         transport.updateWorkerDisplayName(name)
         for (id, removed, operations) in revoked {
-            for connection in pairings.filter({ $0.value == id }).keys { transport.disconnect(connection) }
+            for connection in pairings.filter({ $0.value == id }).keys { eventQueue?.cancelConnection(connection); transport.disconnect(connection) }
             await disconnectRevokedPermissions(controllerID: id, removed: removed, operations: operations)
         }
     }
@@ -532,6 +531,7 @@ actor DroneWorkerService {
         toolLeases.revoke(controllerID: controllerID)
         let connections = pairings.filter { $0.value == controllerID }.map(\.key)
         for connection in connections {
+            eventQueue?.cancelConnection(connection)
             cancelReplayTasks(on: connection)
             pairings.removeValue(forKey: connection); negotiatedCapabilities.removeValue(forKey: connection)
             controllerTransports.removeValue(forKey: connection)
@@ -604,10 +604,11 @@ actor DroneWorkerService {
         if eventQueue == nil {
             let queue = DroneWorkerEventQueue(
                 handle: { [weak self] event in await self?.handle(event) },
-                disconnect: { [weak transport] id in transport?.disconnect(id) }
+                onBackpressureChanged: { [weak transport] id, accepting in if accepting { transport?.resumeReads(id) } }
             )
             eventQueue = queue
             transport.consumerReturnsCredit = true
+            transport.acceptInbound = { id, envelope in queue.acceptEnvelope(envelope, on: id) }
             transport.onEvent = { event in queue.receive(event) }
         }
         applyDevicePolicy(port: port, instance: bonjourInstanceID, metadata: bonjourMetadata)
@@ -757,8 +758,8 @@ private extension DroneWorkerService {
             approvals.pending[request.id] = request
             await eventBus.publish("pairing.changed", target: request.id.uuidString, owner: request.peerID.rawValue, payload: .object([:]))
         case .envelope(let id, _, let envelope):
+            defer { transport.consumed(envelope, on: id) }
             await handle(envelope, connectionID: id)
-            transport.consumed(envelope, on: id)
         case .disconnected(let id, _):
             cancelReplayTasks(on: id)
             approvals.remove(id: id.rawValue)
@@ -1281,8 +1282,8 @@ extension DroneWorkerService {
     func startAgentMonitor(sessionID: DroneSessionID, grant: DroneAgentGrantContext) -> Task<Void, Never> {
         Task { [weak self] in
             guard let self else { return }
-            if let agentManager = self.agentSessionManager, !agentManager.usesPollingBackend {
-                guard let session = await self.agentSessions[sessionID] else { return }
+            if let agentManager = self.agentSessionManager, let session = await self.agentSessions[sessionID],
+               await agentManager.usesEventDrivenStream(jobId: session.jobId) {
                 if let terminalState = await agentManager.waitForExit(jobId: session.jobId, controllerID: session.controllerID) {
                     _ = await self.finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: terminalState)
                 }

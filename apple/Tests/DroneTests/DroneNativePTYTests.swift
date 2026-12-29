@@ -583,6 +583,132 @@ struct DroneNativePTYTests {
         #expect(lstat(catalogURL.path, &fileStat) == 0 && (fileStat.st_mode & 0o777) == 0o600)
     }
 
+    @Test("DronePTY 10 ms leading-edge coalescing echoes immediately after idle and coalesces bursts to >=32 KiB chunks")
+    func ptyLeadingEdgeCoalescingEchoAndBurst() async throws {
+        let workDir = try makeTempDir(prefix: "pty-coalesce")
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        // 1. Burst test: 1 MiB output coalesces cleanly into large chunks (>= 32 KiB max, <= 64 chunks vs ~1024 raw PTY reads).
+        let burst = try DronePTY(
+            executable: "/usr/bin/python3",
+            arguments: ["-u", "-c", "import sys; sys.stdout.buffer.write(b'B' * (256 * 4096)); sys.stdout.buffer.flush()"],
+            workingDirectory: workDir.path,
+            environment: ["TERM": "xterm-256color"],
+            columns: 80,
+            rows: 24
+        )
+        var burstBytes = 0
+        var burstChunks = 0
+        var maxChunkSize = 0
+        for await chunk in burst.outputStream {
+            burstBytes += chunk.count
+            burstChunks += 1
+            if chunk.count > maxChunkSize { maxChunkSize = chunk.count }
+            burst.didConsumeOutput(bytes: chunk.count)
+        }
+        #expect(burstBytes == 256 * 4_096)
+        #expect(maxChunkSize >= 32 * 1_024, "Expected coalesced burst chunk >= 32 KiB, got \(maxChunkSize)")
+        #expect(burstChunks <= 64, "Expected <= 64 chunks for 1 MiB burst, got \(burstChunks)")
+
+        // 2. Interactive leading-edge echo after idle flushes immediately (no 10 ms stall).
+        let echo = try DronePTY(
+            executable: "/bin/cat",
+            arguments: [],
+            workingDirectory: workDir.path,
+            environment: ["TERM": "xterm-256color"],
+            columns: 80,
+            rows: 24
+        )
+        defer { echo.close() }
+        try await Task.sleep(for: .milliseconds(30))
+        let sentAt = ContinuousClock.now
+        try echo.write(Data("Q".utf8))
+        var firstEchoElapsed: Duration?
+        for await chunk in echo.outputStream {
+            echo.didConsumeOutput(bytes: chunk.count)
+            if String(decoding: chunk, as: UTF8.self).contains("Q") {
+                firstEchoElapsed = ContinuousClock.now - sentAt
+                break
+            }
+        }
+        let elapsed = try #require(firstEchoElapsed)
+        #expect(elapsed < .milliseconds(100))
+    }
+
+    @Test("Legacy tmux pipe-pane streams output via DispatchSourceRead with 0 capture-pane spawns while idle and clean fallback")
+    func legacyTmuxPipePaneZeroCapturePollingAndFallback() async throws {
+        let sandbox = try makeTempDir(prefix: "tmux-pipe-pane")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let binDir = sandbox.appendingPathComponent("bin", isDirectory: true)
+        let workDir = sandbox.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let harness = binDir.appendingPathComponent("claude")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: harness)
+        try DroneFileSystem.setMode(0o755, for: harness)
+
+        // Spawn a real dummy child process so EVFILT_PROC monitors a genuine live PID.
+        let dummy = Process()
+        dummy.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        dummy.arguments = ["30"]
+        try dummy.run()
+        defer { if dummy.isRunning { dummy.terminate() } }
+
+        let stub = PipePaneTmuxStub(panePID: dummy.processIdentifier)
+        let registry = try DroneAgentHarnessRegistry(searchPaths: [binDir.path])
+        let quotaGate = try DroneAgentQuotaGate()
+        let secret = "sk-pipe-pane-secret-112233"
+        let scrubberReg = DroneActiveSecretScrubberRegistry()
+        scrubberReg.register(DroneSecretScrubber(secretValues: [secret]), for: "pipe-job")
+        let manager = try DroneAgentSessionManager(
+            registry: registry,
+            quotaGate: quotaGate,
+            tmux: stub,
+            scrubberRegistry: scrubberReg
+        )
+
+        let controllerID = UUID()
+        let grant = DroneAgentGrantContext(controllerID: controllerID, grantedPermissions: .agent, expiresAt: nil)
+        let request = DroneAgentLaunchRequest(
+            jobId: "pipe-job",
+            workspaceId: "ws-pipe",
+            workingDirectory: workDir,
+            harnessName: "claude-code",
+            templateVariables: ["prompt": "go"]
+        )
+        _ = try await manager.launch(request, grant: grant)
+        #expect(await manager.usesEventDrivenStream(jobId: "pipe-job"))
+
+        // Write lines directly into the pipe-pane FIFO (simulating tmux pipe-pane cat).
+        try stub.writeToFIFO(Data("streamed-line-1\nleak=\(secret)\nstreamed-line-2\n".utf8))
+
+        // Read scrollback repeatedly — must incur ZERO capture-pane calls!
+        var collected = ""
+        var offset: UInt64 = 0
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            let res = try await manager.refreshAndReadScrollback(
+                jobId: "pipe-job", controllerID: controllerID, grant: grant, afterByteOffset: offset
+            )
+            collected += String(decoding: res.chunk.data, as: UTF8.self)
+            offset = res.chunk.nextByteOffset
+            if collected.contains("streamed-line-2\n") { break }
+            try await manager.waitForOutput(jobId: "pipe-job", controllerID: controllerID, afterByteOffset: offset)
+        }
+        #expect(collected == "streamed-line-1\nstreamed-line-2\n")
+        #expect(!collected.contains(secret))
+        #expect(stub.captureCount == 0, "Expected 0 capture-pane calls while pipe-pane is active, got \(stub.captureCount)")
+
+        // Terminate the watched PID -> EVFILT_PROC detects exit event-driven!
+        stub.markDead(exitCode: 0)
+        dummy.terminate()
+        let exitState = await manager.waitForExit(jobId: "pipe-job", controllerID: controllerID)
+        #expect(exitState == .exited)
+        #expect(stub.captureCount == 0)
+        try await manager.close(jobId: "pipe-job", controllerID: controllerID)
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir(prefix: String) throws -> URL {
@@ -636,4 +762,71 @@ private final class TestOSCTap: DronePTYOutputTap, @unchecked Sendable {
         stripped.removeSubrange(start.lowerBound ... bel)
         return Data(stripped.utf8)
     }
+}
+
+private final class PipePaneTmuxStub: DroneAgentTmuxControlling {
+    private struct State: Sendable {
+        var fifoPath: String?
+        var isRunning = true
+        var exitCode: Int32?
+        var captureCalls = 0
+        let panePID: Int32
+    }
+
+    private let state: Mutex<State>
+
+    init(panePID: Int32) {
+        self.state = Mutex(State(panePID: panePID))
+    }
+
+    var captureCount: Int { state.withLock { $0.captureCalls } }
+
+    func markDead(exitCode: Int32) {
+        state.withLock {
+            $0.isRunning = false
+            $0.exitCode = exitCode
+        }
+    }
+
+    func writeToFIFO(_ data: Data) throws {
+        guard let path = state.withLock({ $0.fifoPath }) else { throw DroneAgentHarnessError.tmuxUnavailable }
+        let fd = Darwin.open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw DroneAgentHarnessError.tmuxUnavailable }
+        defer { _ = Darwin.close(fd) }
+        _ = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return 0 }
+            return Darwin.write(fd, base, raw.count)
+        }
+    }
+
+    func launchDetached(
+        target _: DroneAgentTmuxTarget, command _: DroneResolvedAgentCommand,
+        workingDirectory _: String, columns _: UInt16, rows _: UInt16,
+        environment _: [String: String], historyLimit _: Int
+    ) throws {}
+
+    func startPipePane(target _: DroneAgentTmuxTarget, fifoPath: String, environment _: [String: String]) throws -> Bool {
+        state.withLock { $0.fifoPath = fifoPath }
+        return true
+    }
+
+    func stopPipePane(target _: DroneAgentTmuxTarget, environment _: [String: String]) throws {}
+
+    func paneStatus(target _: DroneAgentTmuxTarget, environment _: [String: String]) throws -> DroneAgentTmuxPaneStatus {
+        state.withLock {
+            DroneAgentTmuxPaneStatus(isRunning: $0.isRunning, exitCode: $0.exitCode, panePID: $0.panePID, currentCommand: "claude")
+        }
+    }
+
+    func captureScrollback(
+        target _: DroneAgentTmuxTarget, environment _: [String: String],
+        preserveEscapeSequences _: Bool, outputLimit _: Int
+    ) throws -> Data {
+        state.withLock { $0.captureCalls += 1 }
+        return Data()
+    }
+
+    func sendInput(_: Data, target _: DroneAgentTmuxTarget, environment _: [String: String]) throws {}
+    func interrupt(target _: DroneAgentTmuxTarget, environment _: [String: String]) throws {}
+    func terminate(target _: DroneAgentTmuxTarget, environment _: [String: String]) throws {}
 }

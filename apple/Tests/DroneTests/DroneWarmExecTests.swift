@@ -361,6 +361,80 @@ struct DroneWarmExecTests {
         #expect(await engine.activeSessionCount == 0)
     }
 
+    @Test func chunkRingBufferMaintainsO1EvictionAndStrictCursorIndexingAcross10000Chunks() {
+        var ring = DroneWarmExecEngine.ExecChunkRingBuffer()
+        let maxBytes = 64 * 1_024
+        let payload = Data(repeating: 0x41, count: 64)
+        for seq in UInt64(0) ..< 10_000 {
+            ring.append(DroneExecOutputBody(sequence: seq, stream: .stdout, data: payload), maxBytes: maxBytes)
+        }
+        #expect(ring.bufferedBytes <= maxBytes)
+        let first = ring.firstSequence ?? 0
+        #expect(first > 0)
+        var cursor = first
+        var collected = 0
+        while true {
+            let batch = ring.nextBatch(from: cursor, limit: 64)
+            if batch.isEmpty { break }
+            for chunk in batch {
+                #expect(chunk.sequence == cursor)
+                cursor += 1
+                collected += 1
+            }
+        }
+        #expect(cursor == 10_000)
+        #expect(collected == ring.count)
+    }
+
+    @Test func tenThousandLineExecOutputNeverReordersSequences() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let engine = DroneWarmExecEngine(workspaceRoot: workspace, loginEnvironmentLoader: { [:] })
+        let collector = EventCollector()
+        let controllerID = UUID()
+        let connectionID = UUID()
+
+        let script = """
+        python3 -u -c '
+        import sys
+        out = sys.stdout.buffer
+        for i in range(10000):
+            out.write(f"L{i:05d}\\n".encode())
+            if i % 4 == 0:
+                out.flush()
+        '
+        """
+        try await engine.handle(
+            DroneEnvelope(
+                kind: .execStart,
+                requestID: UUID(),
+                body: .exec(.start(DroneExecStartBody(
+                    workingDirectory: "",
+                    shell: "/bin/sh",
+                    command: script,
+                    tty: false,
+                    captureCWD: false
+                )))
+            ),
+            controllerID: controllerID,
+            connectionID: connectionID
+        ) { await collector.append($0) }
+
+        let exited = try await collector.waitForExit(timeout: .seconds(15))
+        #expect(exited.exitCode == 0)
+
+        let sequences = await collector.outputSequences()
+        #expect(!sequences.isEmpty)
+        for (idx, seq) in sequences.enumerated() {
+            #expect(seq == UInt64(idx), "Out-of-order execOutput sequence \(seq) at index \(idx)")
+        }
+        let lines = await collector.stdoutText().split(separator: "\n")
+        #expect(lines.count == 10_000)
+        #expect(lines.first == "L00000")
+        #expect(lines.last == "L09999")
+    }
+
     @Test func loginEnvironmentSanitizesAllowlistAndStripsSessionVars() {
         let cleaned = DroneWarmExecEngine.sanitizeLoginEnvironment([
             "HOME": "/Users/test",
@@ -405,6 +479,7 @@ struct DroneWarmExecTests {
         private var started: DroneSessionID?
         private var stdout = Data()
         private var stderr = Data()
+        private var sequences: [UInt64] = []
         private var exited: DroneExecExitedBody?
         private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -413,6 +488,7 @@ struct DroneWarmExecTests {
             case (.execStarted, .exec(.started)):
                 started = envelope.sessionID
             case (.execOutput, .exec(.output(let output))):
+                sequences.append(output.sequence)
                 if output.stream == .stdout { stdout.append(output.data) } else { stderr.append(output.data) }
             case (.execExited, .exec(.exited(let exit))):
                 exited = exit
@@ -427,6 +503,7 @@ struct DroneWarmExecTests {
         func startedSessionID() -> DroneSessionID? { started }
         func stdoutText() -> String { String(decoding: stdout, as: UTF8.self) }
         func stderrText() -> String { String(decoding: stderr, as: UTF8.self) }
+        func outputSequences() -> [UInt64] { sequences }
 
         func waitUntilOutputContains(_ needle: String, timeout: Duration = .seconds(5)) async throws {
             let deadline = ContinuousClock.now + timeout

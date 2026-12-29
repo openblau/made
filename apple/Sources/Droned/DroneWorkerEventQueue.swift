@@ -1,89 +1,71 @@
 import Foundation
-import Synchronization
 
-/// Network.framework calls receive on the transport's serial queue. Each
-/// connection has one consumer so suspending an RPC preserves its wire order
-/// while other controllers continue making progress.
+/// Per-connection ingress queue wiring `DroneLANTransport` events and
+/// `acceptInbound` watermark backpressure into `DroneWorkerIngressScheduler`.
 final class DroneWorkerEventQueue: Sendable {
-    private typealias Stream = AsyncStream<DroneTransportEvent>
-    private struct Reader: Sendable {
-        let continuation: Stream.Continuation
-        let task: Task<Void, Never>
-    }
-    private struct State: Sendable {
-        var readers: [DroneConnectionID: Reader] = [:]
-        var stopped = false
-    }
+    static let defaultHighWatermark = DroneWorkerIngressScheduler<DroneConnectionID, DroneTransportEvent>.defaultHighWatermark
+    static let defaultLowWatermark = DroneWorkerIngressScheduler<DroneConnectionID, DroneTransportEvent>.defaultLowWatermark
+    static let defaultMaxConcurrentIO = DroneWorkerIngressScheduler<DroneConnectionID, DroneTransportEvent>.defaultMaxConcurrentIO
 
-    private let state = Mutex(State())
+    private static let placeholderPeerID = DronePeerID(
+        rawValue: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    )
+
+    private let scheduler: DroneWorkerIngressScheduler<DroneConnectionID, DroneTransportEvent>
     private let handle: @Sendable (DroneTransportEvent) async -> Void
-    private let disconnect: @Sendable (DroneConnectionID) -> Void
 
     init(
+        highWatermark: Int = DroneWorkerEventQueue.defaultHighWatermark,
+        lowWatermark: Int = DroneWorkerEventQueue.defaultLowWatermark,
+        maxConcurrentIO: Int = DroneWorkerEventQueue.defaultMaxConcurrentIO,
         handle: @escaping @Sendable (DroneTransportEvent) async -> Void,
-        disconnect: @escaping @Sendable (DroneConnectionID) -> Void
+        onBackpressureChanged: (@Sendable (DroneConnectionID, Bool) -> Void)? = nil
     ) {
         self.handle = handle
-        self.disconnect = disconnect
+        self.scheduler = DroneWorkerIngressScheduler(
+            highWatermark: highWatermark,
+            lowWatermark: lowWatermark,
+            maxConcurrentIO: maxConcurrentIO,
+            handle: handle,
+            onBackpressureChanged: onBackpressureChanged
+        )
+    }
+
+    static func dispatchLane(for envelope: DroneEnvelope) -> DroneWorkerDispatchLane {
+        DroneWorkerIngressScheduler<DroneConnectionID, DroneTransportEvent>.dispatchLane(for: envelope)
+    }
+
+    func acceptEnvelope(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) -> Bool {
+        let event = DroneTransportEvent.envelope(
+            id: connectionID,
+            peerID: Self.placeholderPeerID,
+            envelope: envelope
+        )
+        return scheduler.acceptEnvelope(event, envelope: envelope, on: connectionID)
     }
 
     func receive(_ event: DroneTransportEvent) {
-        let id: DroneConnectionID
-        let ended: Bool
         switch event {
-        case .connecting(let connection, _), .connected(let connection, _, _), .envelope(let connection, _, _):
-            id = connection
-            ended = false
+        case .connecting(let connection, _), .connected(let connection, _, _):
+            scheduler.enqueueLifecycle(event, on: connection)
         case .pairingRequired(let request):
-            id = DroneConnectionID(rawValue: request.id)
-            ended = false
+            scheduler.enqueueLifecycle(event, on: DroneConnectionID(rawValue: request.id))
+        case .envelope(let connection, _, let envelope):
+            scheduler.enqueueEnvelopeUnbounded(event, envelope: envelope, on: connection)
         case .disconnected(let connection, _), .failed(.some(let connection), _):
-            id = connection
-            ended = true
+            scheduler.endConnection(connection, with: event)
         case .failed(nil, .connectionLimit):
             return
         case .listening, .failed(nil, _):
-            Task { await handle(event) }
-            return
-        }
-        state.withLock { state in
-            guard !state.stopped else { return }
-            if ended {
-                let reader = state.readers.removeValue(forKey: id)
-                reader?.continuation.finish()
-                reader?.task.cancel()
-                Task {
-                    await reader?.task.value
-                    await handle(event)
-                }
-                return
-            }
-            if state.readers[id] == nil {
-                let (stream, continuation) = Stream.makeStream(bufferingPolicy: .bufferingOldest(64))
-                let task = Task { [handle] in
-                    for await next in stream {
-                        guard !Task.isCancelled else { return }
-                        await handle(next)
-                    }
-                }
-                state.readers[id] = Reader(continuation: continuation, task: task)
-            }
-            if let reader = state.readers[id], case .dropped = reader.continuation.yield(event) {
-                reader.continuation.finish()
-                reader.task.cancel()
-                disconnect(id)
-            }
+            Task { [handle] in await handle(event) }
         }
     }
 
+    func cancelConnection(_ connectionID: DroneConnectionID) {
+        scheduler.cancelConnection(connectionID)
+    }
+
     func stop() {
-        state.withLock { state in
-            state.stopped = true
-            for reader in state.readers.values {
-                reader.continuation.finish()
-                reader.task.cancel()
-            }
-            state.readers.removeAll()
-        }
+        scheduler.stop()
     }
 }

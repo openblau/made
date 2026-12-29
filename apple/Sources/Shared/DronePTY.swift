@@ -11,6 +11,8 @@ import Foundation
 /// parallel `SIGHUP -> SIGKILL` process-group reaping.
 final class DronePTY: @unchecked Sendable {
     static let defaultMaxQueuedWriteBytes = 512 * 1_024
+    static let outputCoalesceWindow: Duration = .milliseconds(10)
+    private static let outputCoalesceWindowNanos: Int64 = 10_000_000
     private static let maxCoalescedChunksPerTurn = 4
     private static let streamHighWaterBytes = 512 * 1_024
     private static let streamLowWaterBytes = 256 * 1_024
@@ -39,6 +41,9 @@ final class DronePTY: @unchecked Sendable {
     private let streamContinuation: AsyncStream<Data>.Continuation?
 
     private var readBuffer: [UInt8] = []
+    private var coalesceBuffer = Data()
+    private var lastEmitInstant: ContinuousClock.Instant?
+    private var coalesceFlushWorkItem: DispatchWorkItem?
     private var readSourceSuspended = true
     private var clientPaused = false
     private var streamThrottled = false
@@ -378,6 +383,9 @@ final class DronePTY: @unchecked Sendable {
     func releaseIdleBuffers() {
         queue.async { [weak self] in
             guard let self else { return }
+            if self.coalesceBuffer.isEmpty {
+                self.coalesceBuffer.removeAll(keepingCapacity: false)
+            }
             self.lock.withLock {
                 self.readBuffer.removeAll(keepingCapacity: false)
             }
@@ -474,6 +482,8 @@ final class DronePTY: @unchecked Sendable {
             writeQueueHeadOffset = 0
             queuedWriteBytes = 0
             readBuffer.removeAll(keepingCapacity: false)
+            coalesceFlushWorkItem?.cancel()
+            coalesceFlushWorkItem = nil
 
             readSource.cancel()
             if readSourceSuspended {
@@ -609,27 +619,14 @@ final class DronePTY: @unchecked Sendable {
 
             let (chunk, hitEOF, hitEAGAIN) = drainCoalescedChunk(fd: state.fd, maxChunk: maxChunk)
             if !chunk.isEmpty {
-                let throttled: Bool = lock.withLock {
-                    inFlightStreamBytes += chunk.count
-                    inFlightStreamChunks += 1
-                    if inFlightStreamBytes >= Self.streamHighWaterBytes
-                        || inFlightStreamChunks >= Self.streamHighWaterChunks {
-                        streamThrottled = true
-                        if !closed && !readSourceSuspended {
-                            readSourceSuspended = true
-                            readSource.suspend()
-                        }
-                        return true
-                    }
-                    return false
-                }
-                streamContinuation?.yield(chunk)
-                emittedChunks += 1
-                if throttled && !hitEOF {
+                let outcome = ingestCoalescedBytesOnQueue(chunk, maxChunk: maxChunk, forceFlush: hitEOF)
+                emittedChunks += outcome.emitted
+                if outcome.throttled && !hitEOF {
                     return
                 }
             }
             if hitEOF {
+                _ = flushCoalesceBufferOnQueue()
                 finishOutputStreamAndNotifyExit()
                 return
             }
@@ -637,6 +634,117 @@ final class DronePTY: @unchecked Sendable {
                 return
             }
         }
+    }
+
+    /// 10 ms leading-edge output coalescing: the first output after >=10 ms idle
+    /// flushes immediately (0 ms typing echo delay), while bursts within the 10 ms
+    /// window coalesce up to 64 KiB before flushing.
+    private func ingestCoalescedBytesOnQueue(
+        _ chunk: Data,
+        maxChunk: Int,
+        forceFlush: Bool
+    ) -> (emitted: Int, throttled: Bool) {
+        let now = ContinuousClock.now
+        let isLeadingEdge = coalesceBuffer.isEmpty
+            && (forceFlush || chunk.count >= maxChunk || lastEmitInstant == nil
+                || lastEmitInstant!.duration(to: now) >= Self.outputCoalesceWindow)
+        if isLeadingEdge {
+            let throttled = emitStreamChunkOnQueue(chunk, at: now)
+            return (1, throttled)
+        }
+        coalesceBuffer.append(chunk)
+        var emitted = 0
+        var throttled = false
+        while coalesceBuffer.count >= maxChunk {
+            let piece: Data
+            if coalesceBuffer.count == maxChunk {
+                piece = coalesceBuffer
+                coalesceBuffer = Data()
+            } else {
+                let split = coalesceBuffer.startIndex + maxChunk
+                piece = Data(coalesceBuffer[coalesceBuffer.startIndex ..< split])
+                coalesceBuffer = Data(coalesceBuffer[split ..< coalesceBuffer.endIndex])
+            }
+            throttled = emitStreamChunkOnQueue(piece, at: now)
+            emitted += 1
+            if throttled && !forceFlush { break }
+        }
+        if coalesceBuffer.isEmpty {
+            cancelCoalesceTimerLocked()
+        } else if forceFlush {
+            if emitStreamChunkOnQueue(takeCoalesceBuffer(), at: now) { throttled = true }
+            emitted += 1
+        } else {
+            armCoalesceTimerOnQueue(now: now)
+        }
+        return (emitted, throttled)
+    }
+
+    private func emitStreamChunkOnQueue(_ chunk: Data, at now: ContinuousClock.Instant) -> Bool {
+        guard !chunk.isEmpty else { return false }
+        lastEmitInstant = now
+        let throttled: Bool = lock.withLock {
+            guard !closed, !outputFinished else { return true }
+            inFlightStreamBytes += chunk.count
+            inFlightStreamChunks += 1
+            if inFlightStreamBytes >= Self.streamHighWaterBytes
+                || inFlightStreamChunks >= Self.streamHighWaterChunks {
+                streamThrottled = true
+                if !closed && !readSourceSuspended {
+                    readSourceSuspended = true
+                    readSource.suspend()
+                }
+                return true
+            }
+            return false
+        }
+        streamContinuation?.yield(chunk)
+        return throttled
+    }
+
+    private func takeCoalesceBuffer() -> Data {
+        cancelCoalesceTimerLocked()
+        let data = coalesceBuffer
+        coalesceBuffer = Data()
+        return data
+    }
+
+    private func cancelCoalesceTimerLocked() {
+        lock.withLock {
+            coalesceFlushWorkItem?.cancel()
+            coalesceFlushWorkItem = nil
+        }
+    }
+
+    private func armCoalesceTimerOnQueue(now: ContinuousClock.Instant) {
+        let alreadyArmed = lock.withLock { coalesceFlushWorkItem != nil }
+        guard !alreadyArmed else { return }
+        let elapsed = lastEmitInstant.map { $0.duration(to: now) } ?? .zero
+        let elapsedNanos = elapsed.components.seconds * 1_000_000_000 + elapsed.components.attoseconds / 1_000_000_000
+        let remainingNanos = max(1_000_000, Self.outputCoalesceWindowNanos - elapsedNanos)
+        let work = DispatchWorkItem { [weak self] in
+            self?.handleCoalesceTimerOnQueue()
+        }
+        let scheduled: Bool = lock.withLock {
+            guard !closed, !outputFinished, coalesceFlushWorkItem == nil else { return false }
+            coalesceFlushWorkItem = work
+            return true
+        }
+        guard scheduled else { return }
+        queue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: remainingNanos)), execute: work)
+    }
+
+    private func handleCoalesceTimerOnQueue() {
+        lock.withLock { coalesceFlushWorkItem = nil }
+        _ = flushCoalesceBufferOnQueue()
+    }
+
+    private func flushCoalesceBufferOnQueue() -> Bool {
+        cancelCoalesceTimerLocked()
+        guard !coalesceBuffer.isEmpty else { return false }
+        let data = coalesceBuffer
+        coalesceBuffer = Data()
+        return emitStreamChunkOnQueue(data, at: .now)
     }
 
     private func handleCallbackGatedRead() {
@@ -664,31 +772,24 @@ final class DronePTY: @unchecked Sendable {
         }
     }
 
-    /// Coalesces consecutive non-blocking `Darwin.read` syscalls into a single
-    /// chunk up to `maxChunk` (64 KiB) without extra allocations or suspend/resume churn.
+    /// Drains immediately available non-blocking `Darwin.read` bytes up to
+    /// `maxChunk` (64 KiB) without spinning on `sched_yield()`.
     private func drainCoalescedChunk(fd: Int32, maxChunk: Int) -> (data: Data, hitEOF: Bool, hitEAGAIN: Bool) {
         var total = 0
         var hitEOF = false
         var hitEAGAIN = false
-        var burstYields = 0
         readBuffer.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
             while total < maxChunk {
                 let n = Darwin.read(fd, base.advanced(by: total), maxChunk - total)
                 if n > 0 {
                     total += n
-                    burstYields = 0
                 } else if n == 0 {
                     hitEOF = true
                     break
                 } else if errno == EINTR {
                     continue
                 } else if errno == EAGAIN || errno == EWOULDBLOCK {
-                    if total >= 1_024 && burstYields < 4 {
-                        burstYields += 1
-                        sched_yield()
-                        continue
-                    }
                     hitEAGAIN = true
                     break
                 } else {
@@ -725,6 +826,7 @@ final class DronePTY: @unchecked Sendable {
     private func drainRemainingBeforeForcedEOF() {
         guard !callbackGated else { return }
         let maxChunk = DroneLimits.maxOutputChunkBytes
+        _ = flushCoalesceBufferOnQueue()
         for _ in 0 ..< 8 {
             let fd: Int32? = lock.withLock {
                 guard !closed, !masterClosed, !outputFinished else { return nil }
@@ -741,6 +843,7 @@ final class DronePTY: @unchecked Sendable {
     }
 
     private func finishOutputStreamAndNotifyExit() {
+        _ = flushCoalesceBufferOnQueue()
         reapLeaderNonBlocking()
         let (shouldNotify, callback, continuation): (
             Bool,
@@ -749,6 +852,8 @@ final class DronePTY: @unchecked Sendable {
         ) = lock.withLock {
             guard !outputFinished else { return (false, nil, nil) }
             outputFinished = true
+            coalesceFlushWorkItem?.cancel()
+            coalesceFlushWorkItem = nil
             readBuffer.removeAll(keepingCapacity: false)
             if !closed && !readSourceSuspended {
                 readSourceSuspended = true
