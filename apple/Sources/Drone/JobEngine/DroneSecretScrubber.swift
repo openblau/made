@@ -111,14 +111,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
     var debugDescription: String { description }
 
     var customMirror: Mirror {
-        Mirror(
-            self,
-            children: [
-                "patternCount": patterns.count,
-                "mode": modeSummary,
-            ],
-            displayStyle: .struct
-        )
+        Mirror(self, children: ["patternCount": patterns.count, "mode": modeSummary], displayStyle: .struct)
     }
 
     private var modeSummary: String {
@@ -280,6 +273,19 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         let hasLF = length >= 1 && raw[start + length - 1] == 0x0A
         let hasCRLF = hasLF && length >= 2 && raw[start + length - 2] == 0x0D
         appendReplacementForMatchedLine(hasCRLF: hasCRLF, hasLF: hasLF, to: &output)
+    }
+
+    func inspectIdlePrefixSafety(
+        _ data: Data, initialEscapeState: DroneVT500EscapeState, carriedVisiblePrefix: [UInt8]
+    ) -> DroneAhoCorasickAutomaton.IdlePrefixSafety {
+        guard hasPatterns, !data.isEmpty else { return .hold }
+        if matchesLine(data, initialEscapeState: initialEscapeState, carriedVisiblePrefix: carriedVisiblePrefix) { return .matched }
+        return data.withUnsafeBytes {
+            automaton.inspectIdlePrefixSafety(
+                $0, initialEscapeState: initialEscapeState,
+                carriedVisiblePrefix: carriedVisiblePrefix, maxRetainedVisible: max(0, maxPatternLength - 1)
+            )
+        }
     }
 
     private func matchesLineBytes(
@@ -815,16 +821,10 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
     var debugDescription: String { description }
 
     var customMirror: Mirror {
-        Mirror(
-            self,
-            children: [
-                "bufferedByteCount": buffer.count,
-                "maxLineBufferBytes": maxLineBufferBytes,
-                "strippedLineCount": strippedLineCount,
-                "suppressingCurrentLine": suppressingCurrentLine,
-            ],
-            displayStyle: .struct
-        )
+        Mirror(self, children: [
+            "bufferedByteCount": buffer.count, "maxLineBufferBytes": maxLineBufferBytes,
+            "strippedLineCount": strippedLineCount, "suppressingCurrentLine": suppressingCurrentLine,
+        ], displayStyle: .struct)
     }
 
     /// Rebinds this streaming scrubber to an updated combined `DroneSecretScrubber`,
@@ -990,6 +990,24 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         return String(decoding: scrub(Data(chunk.utf8)), as: UTF8.self)
     }
 
+    /// Flushes a buffered partial line when idle ONLY if VT500 state is `.ground`
+    /// and the Aho-Corasick automaton has no active prefix match at the trailing bytes.
+    mutating func flushIdleSafePartial() -> Data {
+        guard scrubber.hasPatterns, !suppressingCurrentLine, !buffer.isEmpty else { return Data() }
+        switch scrubber.inspectIdlePrefixSafety(buffer, initialEscapeState: carriedEscapeState, carriedVisiblePrefix: carriedVisiblePrefix) {
+        case .matched:
+            strippedLineCount += 1; suppressingCurrentLine = true; suppressingScrubber = scrubber
+            lastSuppressedByteWasCR = buffer.last == 0x0D
+            buffer.removeAll(keepingCapacity: true); carriedEscapeState = .ground; carriedVisiblePrefix.removeAll(keepingCapacity: true)
+            return Data()
+        case .hold: return Data()
+        case .safeToFlush(let retained):
+            let flushed = buffer; buffer.removeAll(keepingCapacity: true)
+            carriedEscapeState = .ground; carriedVisiblePrefix = retained
+            return flushed
+        }
+    }
+
     /// Flushes and scrubs any remaining unterminated trailing line at EOF.
     mutating func finish() -> Data {
         var output = Data()
@@ -1100,8 +1118,7 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
     /// long SGR/CSI/OSC/DCS/nF/C1 sequences straddling the 64 KiB boundary can never split
     /// a secret across the eviction cut.
     private mutating func evictSafePrefix(to output: inout Data) {
-        let count = buffer.count
-        guard count > 0 else { return }
+        guard !buffer.isEmpty else { return }
         let neededVisible = max(1, scrubber.maxPatternLength)
         let groundBoundary = findSafeGroundEvictionIndex(neededVisible: neededVisible)
 
@@ -1120,7 +1137,7 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         // Fallback for pathological lines containing a single >maxLineBufferBytes escape
         // sequence: evict half the buffer while carrying forward the exact VT500 parser
         // state and the last `maxPatternLength - 1` visible bytes from before the cut.
-        let fallbackFlush = adjustBoundaryForCRLFAndUTF8(max(1, count / 2))
+        let fallbackFlush = adjustBoundaryForCRLFAndUTF8(max(1, buffer.count / 2))
         let splitIndex = buffer.startIndex + fallbackFlush
         let evictedSlice = buffer[buffer.startIndex ..< splitIndex]
         advanceCarriedState(over: evictedSlice, retainVisibleBytes: max(0, scrubber.maxPatternLength - 1))

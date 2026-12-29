@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import Synchronization
 import Testing
 
 @Suite("DRONE-REX-01 Transport Resilience, MTU & Port Binding")
@@ -357,6 +358,229 @@ struct DroneTransportResilienceTests {
         #expect(!okSnapshot.hasLowMTUWarning)
     }
 
+    @Test("Ingress scheduler keeps fast interactive lane unblocked behind slow RPCs and preserves keyed ordering")
+    func ingressSchedulerFastLaneAndKeyedOrdering() async throws {
+        let connID = DroneConnectionID()
+        let syncStarted = AsyncGate()
+        let syncRelease = AsyncGate()
+        let forwardStarted = AsyncGate()
+        let forwardRelease = AsyncGate()
+        let completedOrder = Mutex<[String]>([])
+
+        let scheduler = DroneWorkerIngressScheduler<DroneConnectionID, (label: String, envelope: DroneEnvelope)>(
+            highWatermark: 48,
+            lowWatermark: 24,
+            maxConcurrentIO: 4,
+            handle: { item in
+                switch item.label {
+                case "slow-sync":
+                    syncStarted.open()
+                    await syncRelease.wait()
+                case "slow-forward":
+                    forwardStarted.open()
+                    await forwardRelease.wait()
+                default:
+                    break
+                }
+                completedOrder.withLock { $0.append(item.label) }
+            }
+        )
+
+        let lease = DroneToolLease(
+            id: UUID(), controllerID: UUID(), droneID: UUID(), jobID: DroneJobID(),
+            workspaceID: UUID(), expiresAt: Date().timeIntervalSince1970 + 300
+        )
+        let syncEnv = DroneEnvelope(
+            kind: .toolSync, requestID: UUID(), lease: lease, idempotencyKey: "sync-1",
+            body: .toolSync(DroneToolSyncRequest(workspaceId: "ws-hol", bundle: Data([1]), tip: String(repeating: "a", count: 40)))
+        )
+        let forwardEnv = DroneEnvelope(
+            kind: .portForwardOpen, requestID: UUID(), sessionID: DroneSessionID(),
+            body: .forwardPort(DroneSessionPort(sessionID: UUID(), port: 8080, bindFamily: "ipv4", pid: 1, processName: "srv"))
+        )
+        #expect(scheduler.acceptEnvelope(("slow-sync", syncEnv), envelope: syncEnv, on: connID))
+        #expect(scheduler.acceptEnvelope(("slow-forward", forwardEnv), envelope: forwardEnv, on: connID))
+
+        await syncStarted.wait()
+        await forwardStarted.wait()
+
+        // While both slow RPCs are blocked, interactive/control frames complete immediately.
+        let fastStart = ContinuousClock.now
+        let session = DroneSessionID()
+        let fastCases: [(String, DroneEnvelope)] = [
+            ("fast-input", DroneEnvelope(kind: .input, sessionID: session, body: .input(DroneInputBody(data: Data("a".utf8))))),
+            ("fast-resize", DroneEnvelope(kind: .resize, requestID: UUID(), sessionID: session, body: .resize(DroneResizeBody(columns: 100, rows: 30)))),
+            ("fast-ack", DroneEnvelope(kind: .acknowledge, sessionID: session, body: .attach(DroneAttachBody(afterSequence: 1, afterOffset: 1)))),
+            ("fast-cancel", DroneEnvelope(kind: .cancel, requestID: UUID(), sessionID: session)),
+            ("fast-exec-in", DroneEnvelope(kind: .execInput, requestID: UUID(), sessionID: session, body: .exec(.input(DroneExecInputBody(data: Data("b".utf8)))))),
+            ("fast-heartbeat", DroneEnvelope(kind: .heartbeat)),
+        ]
+        for item in fastCases {
+            #expect(scheduler.acceptEnvelope(item, envelope: item.1, on: connID))
+        }
+        _ = try await waitFor(timeout: .seconds(2)) {
+            let items = completedOrder.withLock { $0 }
+            return items.contains("fast-heartbeat") ? true : nil
+        }
+        let fastElapsed = ContinuousClock.now - fastStart
+        #expect(fastElapsed < .milliseconds(250))
+
+        // Keyed file transfers serialize chunk -> finish strictly per transfer ID.
+        let transferID = UUID()
+        let chunk0 = DroneEnvelope(kind: .transferChunk, requestID: UUID(), body: .transfer(.chunk(id: transferID, offset: 0, data: Data([1]))))
+        let chunk1 = DroneEnvelope(kind: .transferChunk, requestID: UUID(), body: .transfer(.chunk(id: transferID, offset: 1, data: Data([2]))))
+        let finish = DroneEnvelope(kind: .transferFinish, requestID: UUID(), body: .transfer(.finish(id: transferID, sha256: String(repeating: "0", count: 64))))
+        #expect(scheduler.acceptEnvelope(("xfer-0", chunk0), envelope: chunk0, on: connID))
+        #expect(scheduler.acceptEnvelope(("xfer-1", chunk1), envelope: chunk1, on: connID))
+        #expect(scheduler.acceptEnvelope(("xfer-finish", finish), envelope: finish, on: connID))
+
+        _ = try await waitFor(timeout: .seconds(2)) {
+            completedOrder.withLock { $0.contains("xfer-finish") ? true : nil }
+        }
+        let snapshot = completedOrder.withLock { $0 }
+        let idx0 = try #require(snapshot.firstIndex(of: "xfer-0"))
+        let idx1 = try #require(snapshot.firstIndex(of: "xfer-1"))
+        let idxFinish = try #require(snapshot.firstIndex(of: "xfer-finish"))
+        #expect(idx0 < idx1 && idx1 < idxFinish)
+        #expect(!snapshot.contains("slow-sync"))
+        #expect(!snapshot.contains("slow-forward"))
+
+        syncRelease.open()
+        forwardRelease.open()
+        _ = try await waitFor(timeout: .seconds(2)) {
+            let items = completedOrder.withLock { $0 }
+            return (items.contains("slow-sync") && items.contains("slow-forward")) ? true : nil
+        }
+        scheduler.stop()
+    }
+
+    @Test("High/low watermark acceptInbound backpressure handles 500-frame burst over live loopback with zero drops or disconnects")
+    func loopbackBackpressure500FrameBurstNoDropsOrDisconnects() async throws {
+        let workerStorage = ResilienceMemoryStorage()
+        let controllerStorage = ResilienceMemoryStorage()
+        let workerIdentity = DroneIdentityStore(role: .worker, storage: workerStorage)
+        let workerPairings = DronePairingStore(role: .worker, storage: workerStorage)
+        let controllerIdentity = DroneIdentityStore(role: .controller, storage: controllerStorage)
+        let controllerPairings = DronePairingStore(role: .controller, storage: controllerStorage)
+        let workerKey = try workerIdentity.loadOrCreate()
+        let controllerKey = try controllerIdentity.loadOrCreate()
+        let controllerID = try controllerIdentity.loadOrCreatePeerID()
+        let peerID = DronePeerID()
+        try controllerPairings.approve(workerKey.publicKey, for: peerID, replacing: nil)
+        try workerPairings.approve(controllerKey.publicKey, for: controllerID, replacing: nil)
+
+        let worker = DroneLANTransport(
+            role: .worker, identityStore: workerIdentity, pairingStore: workerPairings, tailscaleHintProvider: nil
+        )
+        let controller = DroneLANTransport(
+            role: .controller, identityStore: controllerIdentity, pairingStore: controllerPairings, tailscaleHintProvider: nil
+        )
+        let workerEvents = ResilienceEventRecorder()
+        let controllerEvents = ResilienceEventRecorder()
+        let receivedFrames = Mutex<Int>(0)
+        let pauseTransitions = Mutex<Int>(0)
+        let resumeTransitions = Mutex<Int>(0)
+        let disconnects = Mutex<Int>(0)
+        let syncStartedFlag = Mutex<Bool>(false)
+        let syncRelease = AsyncGate()
+
+        let scheduler = DroneWorkerIngressScheduler<DroneConnectionID, DroneEnvelope>(
+            highWatermark: 48,
+            lowWatermark: 24,
+            maxConcurrentIO: 8,
+            handle: { envelope in
+                if envelope.kind == .toolSync {
+                    syncStartedFlag.withLock { $0 = true }
+                    await syncRelease.wait()
+                } else if envelope.kind == .toolRead {
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
+                receivedFrames.withLock { $0 += 1 }
+            },
+            onBackpressureChanged: { [weak worker] id, accepting in
+                if accepting {
+                    resumeTransitions.withLock { $0 += 1 }
+                    worker?.resumeReads(id)
+                } else {
+                    pauseTransitions.withLock { $0 += 1 }
+                }
+            }
+        )
+        worker.acceptInbound = { id, envelope in
+            scheduler.acceptEnvelope(envelope, envelope: envelope, on: id)
+        }
+        worker.onEvent = { event in
+            workerEvents.record(event)
+            if case .disconnected = event { disconnects.withLock { $0 += 1 } }
+            if case .failed(.some, _) = event { disconnects.withLock { $0 += 1 } }
+        }
+        controller.onEvent = { controllerEvents.record($0) }
+        defer {
+            syncRelease.open()
+            scheduler.stop()
+            controller.stop()
+            worker.stop()
+        }
+
+        worker.startListening()
+        let port = try await waitFor(timeout: .seconds(5)) { workerEvents.listeningPort }
+        let connID = DroneConnectionID()
+        controller.connect(peerID: peerID, host: "127.0.0.1", port: port, connectionID: connID)
+        _ = try await waitFor(timeout: .seconds(5)) { controllerEvents.connectedIDs.contains(connID) ? true : nil }
+
+        // Start a slow toolSync on the connection, then burst 500 valid frames (mix of slow + fast).
+        let burstLease = DroneToolLease(
+            id: UUID(), controllerID: controllerID.rawValue, droneID: peerID.rawValue, jobID: DroneJobID(),
+            workspaceID: UUID(), expiresAt: Date().timeIntervalSince1970 + 300
+        )
+        let syncEnvelope = DroneEnvelope(
+            kind: .toolSync, requestID: UUID(), lease: burstLease, idempotencyKey: "burst-sync-idempotency-0000",
+            body: .toolSync(DroneToolSyncRequest(workspaceId: "ws-burst", bundle: Data([1, 2, 3]), tip: String(repeating: "b", count: 40)))
+        )
+        try syncEnvelope.validate()
+        try await controller.sendWhenWritable(syncEnvelope, on: connID)
+        _ = try await waitFor(timeout: .seconds(5)) { syncStartedFlag.withLock { $0 ? true : nil } }
+
+        let totalBurst = 500
+        let session = DroneSessionID()
+        for idx in 0 ..< totalBurst {
+            let env: DroneEnvelope
+            if idx % 2 == 0 {
+                env = DroneEnvelope(
+                    kind: .toolRead, requestID: UUID(), lease: burstLease,
+                    idempotencyKey: "burst-read-key-\(String(format: "%04d", idx))",
+                    body: .toolRead(DroneToolReadRequest(path: "file-\(idx).txt", maxBytes: 1_024))
+                )
+            } else {
+                env = DroneEnvelope(
+                    kind: .input, requestID: UUID(), sessionID: session,
+                    body: .input(DroneInputBody(data: Data([UInt8(truncatingIfNeeded: idx)])))
+                )
+            }
+            try env.validate()
+            try await controller.sendWhenWritable(env, on: connID)
+            if idx % 64 == 63 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        // All 500 burst frames drain even while the slow toolSync is still executing!
+        _ = try await waitFor(timeout: .seconds(15)) {
+            receivedFrames.withLock { $0 >= totalBurst ? true : nil }
+        }
+        syncRelease.open()
+        _ = try await waitFor(timeout: .seconds(5)) {
+            receivedFrames.withLock { $0 == totalBurst + 1 ? true : nil }
+        }
+        #expect(receivedFrames.withLock { $0 } == totalBurst + 1)
+        #expect(disconnects.withLock { $0 } == 0)
+        // High-watermark backpressure should engage under the 500-frame burst and pair every pause with a resume.
+        let pauses = pauseTransitions.withLock { $0 }
+        let resumes = resumeTransitions.withLock { $0 }
+        #expect(pauses > 0)
+        #expect(resumes == pauses)
+    }
+
     private func allocateClosedLoopbackPort() throws -> UInt16 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         try #require(fd >= 0)
@@ -461,5 +685,33 @@ private final class ResilienceEventRecorder: @unchecked Sendable {
 
     func recordRoute(_ snapshot: DroneTransportRouteSnapshot, for id: DroneConnectionID) {
         lock.withLock { routes[id] = snapshot }
+    }
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func open() {
+        let pending: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard !opened else { return [] }
+            opened = true
+            let list = waiters
+            waiters.removeAll()
+            return list
+        }
+        for waiter in pending { waiter.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let immediate: Bool = lock.withLock {
+                if opened { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if immediate { continuation.resume() }
+        }
     }
 }

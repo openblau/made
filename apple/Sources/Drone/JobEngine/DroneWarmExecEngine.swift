@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import os
+import Synchronization
 
 // MARK: - Persistent Warm Remote Exec Engine (`exec.v1`)
 
@@ -22,30 +23,109 @@ actor DroneWarmExecEngine {
         var orphanLifetime: Duration = .seconds(30 * 60)
     }
 
+    private enum ProcessEvent: Sendable {
+        case output(DroneExecStream, Data)
+        case exit(DroneWarmExecProcess.ExitOutcome)
+    }
+
+    /// O(1) power-of-two ring buffer for strictly contiguous `DroneExecOutputBody`
+    /// sequences: O(1) append, O(1) head eviction, and O(1) cursor lookup.
+    struct ExecChunkRingBuffer: Sendable {
+        private var storage: [DroneExecOutputBody?] = []
+        private var head = 0
+        private var itemCount = 0
+        private(set) var bufferedBytes = 0
+
+        var count: Int { itemCount }
+        var isEmpty: Bool { itemCount == 0 }
+
+        var firstSequence: UInt64? {
+            !isEmpty ? storage[head]?.sequence : nil
+        }
+
+        mutating func append(_ chunk: DroneExecOutputBody, maxBytes: Int) {
+            if itemCount == storage.count {
+                grow()
+            }
+            let mask = storage.count - 1
+            storage[(head + itemCount) & mask] = chunk
+            itemCount += 1
+            bufferedBytes += chunk.data.count
+            while bufferedBytes > maxBytes, !isEmpty {
+                if let evicted = storage[head] {
+                    bufferedBytes -= evicted.data.count
+                }
+                storage[head] = nil
+                head = (head + 1) & mask
+                itemCount -= 1
+            }
+        }
+
+        func nextBatch(from sequence: UInt64, limit: Int) -> [DroneExecOutputBody] {
+            guard !isEmpty, limit > 0, let first = storage[head] else { return [] }
+            let startSeq = max(sequence, first.sequence)
+            let offset = Int(startSeq - first.sequence)
+            guard offset < itemCount else { return [] }
+            let take = min(limit, itemCount - offset)
+            let mask = storage.count - 1
+            var result: [DroneExecOutputBody] = []
+            result.reserveCapacity(take)
+            for idx in 0 ..< take {
+                if let item = storage[(head + offset + idx) & mask] {
+                    result.append(item)
+                }
+            }
+            return result
+        }
+
+        private mutating func grow() {
+            let newCapacity = max(64, storage.count * 2)
+            var next = [DroneExecOutputBody?](repeating: nil, count: newCapacity)
+            if !isEmpty {
+                let oldMask = storage.count - 1
+                for idx in 0 ..< itemCount {
+                    next[idx] = storage[(head + idx) & oldMask]
+                }
+            }
+            storage = next
+            head = 0
+        }
+    }
+
     private final class Session {
         let id: DroneSessionID
         let controllerID: UUID
         let copyFolder: String?
         let process: DroneWarmExecProcess
+        let eventContinuation: AsyncStream<ProcessEvent>.Continuation
         var connectionID: UUID?
         var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var send: Send?
-        var chunks: [DroneExecOutputBody] = []
-        var bufferedBytes = 0
+        var chunkRing = ExecChunkRingBuffer()
         var nextSequence: UInt64 = 0
         var deliveredSequence: UInt64 = 0
         var exited: DroneExecExitedBody?
         var exitDelivered = false
         var acceptedInputOffset: UInt64 = 0
+        var ingestTask: Task<Void, Never>?
         var deliveryTask: Task<Void, Never>?
         var expiryTask: Task<Void, Never>?
         var waiters: [CheckedContinuation<Void, Never>] = []
 
-        init(id: DroneSessionID, controllerID: UUID, copyFolder: String?, process: DroneWarmExecProcess, connectionID: UUID, send: @escaping Send) {
+        init(
+            id: DroneSessionID,
+            controllerID: UUID,
+            copyFolder: String?,
+            process: DroneWarmExecProcess,
+            eventContinuation: AsyncStream<ProcessEvent>.Continuation,
+            connectionID: UUID,
+            send: @escaping Send
+        ) {
             self.id = id
             self.controllerID = controllerID
             self.copyFolder = copyFolder
             self.process = process
+            self.eventContinuation = eventContinuation
             self.connectionID = connectionID
             self.send = send
         }
@@ -184,6 +264,8 @@ actor DroneWarmExecEngine {
         let targets = sessions.values.filter { controllerID == nil || $0.controllerID == controllerID }
         for session in targets {
             sessions.removeValue(forKey: session.id)
+            session.eventContinuation.finish()
+            session.ingestTask?.cancel()
             session.deliveryTask?.cancel()
             session.expiryTask?.cancel()
             session.wake()
@@ -227,6 +309,7 @@ actor DroneWarmExecEngine {
         var committed = false
         defer { if !committed { release(sessionID) } }
 
+        let (eventStream, eventContinuation) = AsyncStream<ProcessEvent>.makeStream()
         let process = try DroneWarmExecProcess(
             shell: start.shell,
             command: start.command,
@@ -238,17 +321,30 @@ actor DroneWarmExecEngine {
             xpixel: start.xpixel,
             ypixel: start.ypixel,
             captureCWD: start.captureCWD,
-            onOutput: { [weak self] stream, data in
-                Task { await self?.recordOutput(sessionID: sessionID, stream: stream, data: data) }
+            onOutput: { stream, data in
+                eventContinuation.yield(.output(stream, data))
             },
-            onExit: { [weak self] outcome in
-                Task { await self?.recordExit(sessionID: sessionID, outcome: outcome) }
+            onExit: { outcome in
+                eventContinuation.yield(.exit(outcome))
+                eventContinuation.finish()
             }
         )
         let session = Session(
             id: sessionID, controllerID: controllerID, copyFolder: start.copyFolder,
-            process: process, connectionID: connectionID, send: send
+            process: process, eventContinuation: eventContinuation, connectionID: connectionID, send: send
         )
+        session.ingestTask = Task { [weak self] in
+            for await event in eventStream {
+                guard !Task.isCancelled, let self else { return }
+                switch event {
+                case .output(let stream, let data):
+                    await self.recordOutput(sessionID: sessionID, stream: stream, data: data)
+                    process.didConsumeOutput(bytes: data.count)
+                case .exit(let outcome):
+                    await self.recordExit(sessionID: sessionID, outcome: outcome)
+                }
+            }
+        }
         sessions[sessionID] = session
         committed = true
 
@@ -272,7 +368,7 @@ actor DroneWarmExecEngine {
         guard let sessionID, let session = sessions[sessionID], session.controllerID == controllerID else {
             throw DroneTerminalError.invalidSession
         }
-        if let first = session.chunks.first, attach.afterSequence < first.sequence {
+        if let firstSequence = session.chunkRing.firstSequence, attach.afterSequence < firstSequence {
             throw DroneTerminalError.outputGap
         }
         session.deliveryTask?.cancel()
@@ -353,6 +449,8 @@ actor DroneWarmExecEngine {
             throw DroneTerminalError.invalidSession
         }
         sessions.removeValue(forKey: sessionID)
+        session.eventContinuation.finish()
+        session.ingestTask?.cancel()
         session.deliveryTask?.cancel()
         session.expiryTask?.cancel()
         session.wake()
@@ -370,11 +468,7 @@ actor DroneWarmExecEngine {
             let piece = Data(rest.prefix(DroneLimits.maxOutputChunkBytes))
             let chunk = DroneExecOutputBody(sequence: session.nextSequence, stream: stream, data: piece)
             session.nextSequence += 1
-            session.chunks.append(chunk)
-            session.bufferedBytes += piece.count
-            while session.bufferedBytes > configuration.maxRetainedOutputBytes, !session.chunks.isEmpty {
-                session.bufferedBytes -= session.chunks.removeFirst().data.count
-            }
+            session.chunkRing.append(chunk, maxBytes: configuration.maxRetainedOutputBytes)
             rest = rest.dropFirst(piece.count)
         }
         session.wake()
@@ -410,7 +504,7 @@ actor DroneWarmExecEngine {
 
     private func runDeliveryLoop(sessionID: DroneSessionID, connectionID: UUID, send: Send) async {
         while !Task.isCancelled, let session = sessions[sessionID], session.connectionID == connectionID {
-            let pending = session.chunks.filter { $0.sequence >= session.deliveredSequence }
+            let pending = session.chunkRing.nextBatch(from: session.deliveredSequence, limit: 64)
             if !pending.isEmpty {
                 for chunk in pending {
                     guard !Task.isCancelled, sessions[sessionID] === session, session.connectionID == connectionID else { return }
@@ -460,6 +554,8 @@ actor DroneWarmExecEngine {
     private func expireSession(_ id: DroneSessionID) async {
         guard let session = sessions[id], session.connectionID == nil || session.exitDelivered else { return }
         sessions.removeValue(forKey: id)
+        session.eventContinuation.finish()
+        session.ingestTask?.cancel()
         session.deliveryTask?.cancel()
         session.wake()
         if session.exited == nil {
@@ -687,6 +783,435 @@ actor DroneWarmExecEngine {
 
     private static func shellQuoted(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+// MARK: - Worker Ingress Backpressure & Multi-Lane Scheduler (#549)
+
+enum DroneWorkerIOOrderingKey: Hashable, Sendable {
+    case session(DroneSessionID)
+    case transfer(UUID)
+    case workspace(String)
+    case idempotency(String)
+}
+
+enum DroneWorkerDispatchLane: Hashable, Sendable {
+    case fast
+    case io(key: DroneWorkerIOOrderingKey?)
+}
+
+/// Per-connection ingress scheduler with high/low watermark TCP backpressure,
+/// a non-blocking interactive/control fast lane, and bounded concurrent
+/// keyed/unkeyed I/O lanes. Eliminates serial HOL blocking and drop-disconnects
+/// while preserving strict lifecycle, per-session, per-transfer, and per-workspace ordering.
+final class DroneWorkerIngressScheduler<ConnectionID: Hashable & Sendable, Event: Sendable>: Sendable {
+    static var defaultHighWatermark: Int { 48 }
+    static var defaultLowWatermark: Int { 24 }
+    static var defaultMaxConcurrentIO: Int { 8 }
+
+    private struct QueuedItem: Sendable {
+        let sequence: UInt64
+        let event: Event
+    }
+
+    private struct FIFOQueue<Element: Sendable>: Sendable {
+        private var storage: [Element] = []
+        private var head = 0
+
+        var isEmpty: Bool { head >= storage.count }
+        var first: Element? { head < storage.count ? storage[head] : nil }
+
+        mutating func append(_ element: Element) { storage.append(element) }
+
+        mutating func popFirst() -> Element? {
+            guard head < storage.count else { return nil }
+            let element = storage[head]
+            head += 1
+            if head == storage.count {
+                storage.removeAll(keepingCapacity: true)
+                head = 0
+            } else if head >= 32 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+            return element
+        }
+    }
+
+    private struct KeyedIOQueue: Sendable {
+        var queue = FIFOQueue<QueuedItem>()
+        var inFlight = false
+    }
+
+    private struct ConnectionState: Sendable {
+        let generation = UUID()
+        var pendingCount = 0
+        var readPaused = false
+        var nextSequence: UInt64 = 0
+        var lifecycleRunning = false
+        var lifecycleQueue = FIFOQueue<Event>()
+        var lifecycleTask: Task<Void, Never>?
+        var fastQueue = FIFOQueue<Event>()
+        var fastTask: Task<Void, Never>?
+        var activeIOCount = 0
+        var activeIOTasks: [UUID: Task<Void, Never>] = [:]
+        var unkeyedIO = FIFOQueue<QueuedItem>()
+        var keyedIO: [DroneWorkerIOOrderingKey: KeyedIOQueue] = [:]
+        var readyKeys = FIFOQueue<DroneWorkerIOOrderingKey>()
+    }
+
+    private struct State: Sendable {
+        var connections: [ConnectionID: ConnectionState] = [:]
+        var stopped = false
+    }
+
+    let highWatermark: Int
+    let lowWatermark: Int
+    let maxConcurrentIO: Int
+
+    private let state = Mutex(State())
+    private let handle: @Sendable (Event) async -> Void
+    private let onBackpressureChanged: (@Sendable (ConnectionID, Bool) -> Void)?
+
+    init(
+        highWatermark: Int = 48,
+        lowWatermark: Int = 24,
+        maxConcurrentIO: Int = 8,
+        handle: @escaping @Sendable (Event) async -> Void,
+        onBackpressureChanged: (@Sendable (ConnectionID, Bool) -> Void)? = nil
+    ) {
+        self.highWatermark = max(1, highWatermark)
+        self.lowWatermark = max(0, min(lowWatermark, self.highWatermark - 1))
+        self.maxConcurrentIO = max(1, maxConcurrentIO)
+        self.handle = handle
+        self.onBackpressureChanged = onBackpressureChanged
+    }
+
+    static func dispatchLane(for envelope: DroneEnvelope) -> DroneWorkerDispatchLane {
+        if case .transfer(let message) = envelope.body {
+            switch message {
+            case .chunk(let id, _, _), .finish(let id, _), .cancel(let id):
+                return .io(key: .transfer(id))
+            default:
+                return .io(key: nil)
+            }
+        }
+        switch envelope.kind {
+        case .heartbeat, .benchmarkProbe,
+             .input, .resize, .acknowledge, .cancel,
+             .execInput, .execResize, .execCancel, .execAttach, .execClose,
+             .attach, .reconnect, .detach, .resync, .close, .undoClose,
+             .toolAttach, .toolCancel,
+             .requestToolLease, .revokeLease, .eventSubscribe:
+            return .fast
+        case .toolSync:
+            if case .toolSync(let request) = envelope.body {
+                return .io(key: .workspace(request.workspaceId))
+            }
+            return .io(key: nil)
+        case .toolEdit:
+            return .io(key: envelope.lease.map { .workspace($0.workspaceID.uuidString) })
+        case .toolRead, .portForwardOpen, .ports, .execStart, .execProbe, .resumeRecords:
+            return .io(key: nil)
+        case .toolRun, .toolDiff, .create:
+            return .io(key: envelope.idempotencyKey.map { .idempotency($0) })
+        case .fastCommand, .activity, .workingDirectory:
+            return .io(key: envelope.sessionID.map { .session($0) })
+        default:
+            return .fast
+        }
+    }
+
+    func acceptEnvelope(_ event: Event, envelope: DroneEnvelope, on connectionID: ConnectionID) -> Bool {
+        let result: (accepted: Bool, notifyPause: Bool) = state.withLock { state in
+            guard !state.stopped else { return (false, false) }
+            var conn = state.connections[connectionID] ?? ConnectionState()
+            if conn.pendingCount >= highWatermark {
+                let newlyPaused = !conn.readPaused
+                conn.readPaused = true
+                state.connections[connectionID] = conn
+                return (false, newlyPaused)
+            }
+            enqueueEnvelopeLocked(event, envelope: envelope, into: &conn)
+            let generation = conn.generation
+            if !conn.lifecycleRunning {
+                scheduleWorkersLocked(for: connectionID, generation: generation, conn: &conn)
+            }
+            state.connections[connectionID] = conn
+            return (true, false)
+        }
+        if result.notifyPause {
+            onBackpressureChanged?(connectionID, false)
+        }
+        return result.accepted
+    }
+
+    func enqueueEnvelopeUnbounded(_ event: Event, envelope: DroneEnvelope, on connectionID: ConnectionID) {
+        let notifyPause: Bool = state.withLock { state in
+            guard !state.stopped else { return false }
+            var conn = state.connections[connectionID] ?? ConnectionState()
+            enqueueEnvelopeLocked(event, envelope: envelope, into: &conn)
+            let newlyPaused: Bool
+            if conn.pendingCount >= highWatermark && !conn.readPaused {
+                conn.readPaused = true
+                newlyPaused = true
+            } else {
+                newlyPaused = false
+            }
+            let generation = conn.generation
+            if !conn.lifecycleRunning {
+                scheduleWorkersLocked(for: connectionID, generation: generation, conn: &conn)
+            }
+            state.connections[connectionID] = conn
+            return newlyPaused
+        }
+        if notifyPause {
+            onBackpressureChanged?(connectionID, false)
+        }
+    }
+
+    func enqueueLifecycle(_ event: Event, on connectionID: ConnectionID) {
+        state.withLock { state in
+            guard !state.stopped else { return }
+            var conn = state.connections[connectionID] ?? ConnectionState()
+            conn.lifecycleQueue.append(event)
+            if !conn.lifecycleRunning {
+                conn.lifecycleRunning = true
+                let generation = conn.generation
+                conn.lifecycleTask = Task { [weak self] in
+                    await self?.runLifecycleLoop(for: connectionID, generation: generation)
+                }
+            }
+            state.connections[connectionID] = conn
+        }
+    }
+
+    func endConnection(_ connectionID: ConnectionID, with event: Event) {
+        let endedTasks: (lifecycle: Task<Void, Never>?, fast: Task<Void, Never>?)? = state.withLock { state in
+            guard !state.stopped else { return nil }
+            guard let conn = state.connections.removeValue(forKey: connectionID) else {
+                return (nil, nil)
+            }
+            conn.lifecycleTask?.cancel()
+            conn.fastTask?.cancel()
+            for task in conn.activeIOTasks.values { task.cancel() }
+            return (conn.lifecycleTask, conn.fastTask)
+        }
+        if let endedTasks {
+            Task { [handle] in
+                await endedTasks.lifecycle?.value
+                await endedTasks.fast?.value
+                await handle(event)
+            }
+        }
+    }
+
+    func cancelConnection(_ connectionID: ConnectionID) {
+        state.withLock { state in
+            guard let conn = state.connections.removeValue(forKey: connectionID) else { return }
+            conn.lifecycleTask?.cancel()
+            conn.fastTask?.cancel()
+            for task in conn.activeIOTasks.values { task.cancel() }
+        }
+    }
+
+    func stop() {
+        state.withLock { state in
+            state.stopped = true
+            for conn in state.connections.values {
+                conn.lifecycleTask?.cancel()
+                conn.fastTask?.cancel()
+                for task in conn.activeIOTasks.values { task.cancel() }
+            }
+            state.connections.removeAll()
+        }
+    }
+
+    private func enqueueEnvelopeLocked(
+        _ event: Event,
+        envelope: DroneEnvelope,
+        into conn: inout ConnectionState
+    ) {
+        conn.pendingCount += 1
+        let seq = conn.nextSequence
+        conn.nextSequence &+= 1
+        switch Self.dispatchLane(for: envelope) {
+        case .fast:
+            conn.fastQueue.append(event)
+        case .io(nil):
+            conn.unkeyedIO.append(QueuedItem(sequence: seq, event: event))
+        case .io(.some(let key)):
+            var keyed = conn.keyedIO[key] ?? KeyedIOQueue()
+            let wasEmpty = keyed.queue.isEmpty
+            keyed.queue.append(QueuedItem(sequence: seq, event: event))
+            if wasEmpty && !keyed.inFlight { conn.readyKeys.append(key) }
+            conn.keyedIO[key] = keyed
+        }
+    }
+
+    private func scheduleWorkersLocked(
+        for connectionID: ConnectionID,
+        generation: UUID,
+        conn: inout ConnectionState
+    ) {
+        if conn.fastTask == nil && !conn.fastQueue.isEmpty {
+            conn.fastTask = Task { [weak self] in
+                await self?.runFastLoop(for: connectionID, generation: generation)
+            }
+        }
+        while conn.activeIOCount < maxConcurrentIO {
+            guard let next = popNextReadyIOLocked(from: &conn) else { break }
+            let taskID = UUID()
+            conn.activeIOCount += 1
+            let task = Task<Void, Never> { [weak self] in
+                await self?.runIOItem(
+                    next.event, key: next.key, taskID: taskID, for: connectionID, generation: generation
+                )
+            }
+            conn.activeIOTasks[taskID] = task
+        }
+    }
+
+    private func popNextReadyIOLocked(
+        from conn: inout ConnectionState
+    ) -> (event: Event, key: DroneWorkerIOOrderingKey?)? {
+        while let key = conn.readyKeys.first {
+            guard let keyed = conn.keyedIO[key], !keyed.inFlight, !keyed.queue.isEmpty else {
+                _ = conn.readyKeys.popFirst()
+                continue
+            }
+            break
+        }
+        let unkeyedNext = conn.unkeyedIO.first
+        let keyedHeadKey = conn.readyKeys.first
+        let keyedNext = keyedHeadKey.flatMap { conn.keyedIO[$0]?.queue.first }
+        switch (unkeyedNext, keyedNext) {
+        case (nil, nil): return nil
+        case (.some, nil):
+            guard let item = conn.unkeyedIO.popFirst() else { return nil }
+            return (item.event, nil)
+        case (nil, .some):
+            return popFrontKeyedIOLocked(from: &conn)
+        case (.some(let u), .some(let k)):
+            if u.sequence <= k.sequence {
+                guard let item = conn.unkeyedIO.popFirst() else { return nil }
+                return (item.event, nil)
+            }
+            return popFrontKeyedIOLocked(from: &conn)
+        }
+    }
+
+    private func popFrontKeyedIOLocked(
+        from conn: inout ConnectionState
+    ) -> (event: Event, key: DroneWorkerIOOrderingKey?)? {
+        guard let key = conn.readyKeys.popFirst(),
+              var keyed = conn.keyedIO[key],
+              let item = keyed.queue.popFirst()
+        else { return nil }
+        keyed.inFlight = true
+        conn.keyedIO[key] = keyed
+        return (item.event, key)
+    }
+
+    private func runLifecycleLoop(for connectionID: ConnectionID, generation: UUID) async {
+        while !Task.isCancelled {
+            let next: Event? = state.withLock { state in
+                guard !state.stopped,
+                      var conn = state.connections[connectionID],
+                      conn.generation == generation
+                else { return nil }
+                if let event = conn.lifecycleQueue.popFirst() {
+                    state.connections[connectionID] = conn
+                    return event
+                }
+                conn.lifecycleRunning = false
+                conn.lifecycleTask = nil
+                scheduleWorkersLocked(for: connectionID, generation: generation, conn: &conn)
+                state.connections[connectionID] = conn
+                return nil
+            }
+            guard let next else { return }
+            await handle(next)
+        }
+    }
+
+    private func runFastLoop(for connectionID: ConnectionID, generation: UUID) async {
+        while !Task.isCancelled {
+            let next: Event? = state.withLock { state in
+                guard !state.stopped,
+                      var conn = state.connections[connectionID],
+                      conn.generation == generation
+                else { return nil }
+                if conn.lifecycleRunning {
+                    conn.fastTask = nil
+                    state.connections[connectionID] = conn
+                    return nil
+                }
+                if let event = conn.fastQueue.popFirst() {
+                    state.connections[connectionID] = conn
+                    return event
+                }
+                conn.fastTask = nil
+                state.connections[connectionID] = conn
+                return nil
+            }
+            guard let next else { return }
+            await handle(next)
+            let shouldResume: Bool = state.withLock { state in
+                guard !state.stopped,
+                      var conn = state.connections[connectionID],
+                      conn.generation == generation
+                else { return false }
+                conn.pendingCount = max(0, conn.pendingCount - 1)
+                let resume = conn.readPaused && conn.pendingCount <= lowWatermark
+                if resume { conn.readPaused = false }
+                state.connections[connectionID] = conn
+                return resume
+            }
+            if shouldResume {
+                onBackpressureChanged?(connectionID, true)
+            }
+        }
+    }
+
+    private func runIOItem(
+        _ event: Event,
+        key: DroneWorkerIOOrderingKey?,
+        taskID: UUID,
+        for connectionID: ConnectionID,
+        generation: UUID
+    ) async {
+        if !Task.isCancelled {
+            await handle(event)
+        }
+        let shouldResume: Bool = state.withLock { state in
+            guard !state.stopped,
+                  var conn = state.connections[connectionID],
+                  conn.generation == generation
+            else { return false }
+            conn.activeIOTasks.removeValue(forKey: taskID)
+            conn.activeIOCount = max(0, conn.activeIOCount - 1)
+            conn.pendingCount = max(0, conn.pendingCount - 1)
+            if let key, var keyed = conn.keyedIO[key] {
+                keyed.inFlight = false
+                if keyed.queue.isEmpty {
+                    conn.keyedIO.removeValue(forKey: key)
+                } else {
+                    conn.keyedIO[key] = keyed
+                    conn.readyKeys.append(key)
+                }
+            }
+            let resume = conn.readPaused && conn.pendingCount <= lowWatermark
+            if resume { conn.readPaused = false }
+            if !conn.lifecycleRunning {
+                scheduleWorkersLocked(for: connectionID, generation: generation, conn: &conn)
+            }
+            state.connections[connectionID] = conn
+            return resume
+        }
+        if shouldResume {
+            onBackpressureChanged?(connectionID, true)
+        }
     }
 }
 #endif

@@ -444,6 +444,63 @@ struct DroneCursorReplayV2Tests {
             )
         }
     }
+
+    @Test("DroneJobStore F_BARRIERFSYNC creation speed and coalesced launch+processGroup crash recovery")
+    func jobStoreBarrierFsyncSpeedAndCrashRecovery() throws {
+        let sandbox = try StreamingTestSandbox(prefix: "job-store-barrier")
+        defer { sandbox.cleanup() }
+        let controllerID = UUID()
+        let workspaceID = UUID()
+        var limits = DroneJobEngineLimits()
+        limits.maximumJobsPerController = 256
+        limits.maximumConcurrentJobs = 256
+
+        // 1. Create 200 jobs and verify F_BARRIERFSYNC keeps persistence fast and crash-recoverable.
+        let benchDir = sandbox.url.appendingPathComponent("bench-200", isDirectory: true)
+        let store = try DroneJobStore(stateURL: benchDir, limits: limits)
+        let req = DroneJobRequest(
+            workspaceID: workspaceID,
+            operation: .process(DroneProcessOperation(executablePath: "/usr/bin/true"))
+        )
+        let started = ContinuousClock.now
+        for idx in 0 ..< 200 {
+            _ = try store.create(DroneJobCreate(
+                controllerID: controllerID,
+                idempotencyKey: "barrier-create-\(idx)",
+                request: req
+            ))
+        }
+        let elapsed = ContinuousClock.now - started
+        #expect(store.jobCount == 200)
+        // Generous ceiling for loaded CI while proving F_BARRIERFSYNC eliminates blocking fsync stalls.
+        #expect(elapsed < .seconds(2))
+
+        // 2. Coalesced recordLaunchAndProcessGroup writes both barriers in ONE barrier sync and recovers cleanly.
+        let recoveryDir = sandbox.url.appendingPathComponent("recovery", isDirectory: true)
+        let seeded = try DroneJobStore(stateURL: recoveryDir, limits: limits)
+        let coalescedJob = try seeded.create(DroneJobCreate(
+            controllerID: controllerID, idempotencyKey: "coalesced-own-pgrp", request: req
+        )).snapshot
+        try seeded.markRunning(id: coalescedJob.id)
+        try seeded.recordLaunchAndProcessGroup(
+            id: coalescedJob.id,
+            group: DroneProcessGroupRecord(groupID: getpgrp(), leaderStartSeconds: 0, leaderStartMicroseconds: 0)
+        )
+        #expect(seeded.sidecarBarrierFsyncCount == 1)
+
+        // Crash after markLaunching (before processGroup recorded) still flags unverified group on recovery.
+        let crashBeforeGroup = try seeded.create(DroneJobCreate(
+            controllerID: controllerID, idempotencyKey: "crash-before-group", request: req
+        )).snapshot
+        try seeded.markRunning(id: crashBeforeGroup.id)
+        try seeded.markLaunching(id: crashBeforeGroup.id)
+        #expect(seeded.sidecarBarrierFsyncCount == 2)
+
+        let recovered = try DroneJobStore(stateURL: recoveryDir, limits: limits)
+        #expect(recovered.unverifiedProcessGroupCount == 2)
+        #expect(try recovered.snapshot(id: coalescedJob.id, controllerID: controllerID).failure?.code == .workerRestarted)
+        #expect(try recovered.snapshot(id: crashBeforeGroup.id, controllerID: controllerID).failure?.code == .workerRestarted)
+    }
 }
 
 @Suite("DRONE-REX-11: Non-Blocking Cancellable Streaming Harvest")

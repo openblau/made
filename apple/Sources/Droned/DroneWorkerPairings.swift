@@ -1019,7 +1019,13 @@ extension DroneWorkerService {
                                          environment: spawn.environment, fingerprint: fingerprint, timeout: .milliseconds(operation.timeoutMilliseconds), keepOpen: keepOpen)
         do {
             let body = DroneCreateBody(workspaceID: request.workspaceID, environment: [:], columns: 80, rows: 24)
-            let session = try await terminals.create(body, pairingID: Self.localJobOwner, idempotencyKey: create.idempotencyKey, localLaunch: launch)
+            let sessionTransform: (any DroneTerminalOutputTransforming)? = spawn.scrubber.hasPatterns
+                ? DroneTerminalSecretScrubberTransform(scrubber: spawn.scrubber)
+                : nil
+            let session = try await terminals.create(
+                body, pairingID: Self.localJobOwner, idempotencyKey: create.idempotencyKey,
+                localLaunch: launch, outputTransform: sessionTransform
+            )
             let target = DroneTarget(kind: .term, uuid: session.sessionID.rawValue, label: params["label"]?.text)
             do { try registerTarget(target) } catch {
                 try? await terminals.close(session.sessionID, pairingID: Self.localJobOwner)
@@ -1332,12 +1338,19 @@ extension DroneWorkerService {
     }
 }
 
-struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
+struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming, DroneTerminalIdleFlushable {
     private let streaming: DroneActiveStreamingScrubber
     init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
+    init(scrubber: DroneSecretScrubber) {
+        let localRegistry = DroneActiveSecretScrubberRegistry()
+        localRegistry.register(scrubber, for: "session")
+        streaming = localRegistry.makeStreamingSession()
+    }
+    var hasPendingData: Bool { streaming.hasPendingData }
     func transform(_ data: Data) -> Data { streaming.scrub(data) }
     func refreshPolicy() -> Data { streaming.refreshPolicy() }
     func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
+    func flushIdleSafePartial() -> Data { streaming.flushIdleSafePartial() }
     func finish() -> Data { streaming.finish() }
 }
 

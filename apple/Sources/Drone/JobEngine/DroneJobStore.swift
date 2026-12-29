@@ -447,14 +447,10 @@ final class DroneJobStore: @unchecked Sendable {
     func markLaunching(id: DroneJobID) throws {
         let entry = try lookupJob(id: id)
         let toResume: [CheckedContinuation<Void, Never>] = try entry.ioLock.withLock {
-            guard try indexLock.withLock({
-                guard !entry.removed else { throw DroneJobError.jobNotFound }
-                return entry.job.launching != true
-            }) else { return [] }
+            guard try indexLock.withLock({ guard !entry.removed else { throw DroneJobError.jobNotFound }; return entry.job.launching != true })
+            else { return [] }
             let timestamp = now()
-            let frame = DroneJobSidecarCodec.encodeBarrier(
-                kind: DroneJobSidecarCodec.barrierKindLaunching, timestamp: timestamp
-            )
+            let frame = DroneJobSidecarCodec.encodeBarrier(kind: DroneJobSidecarCodec.barrierKindLaunching, timestamp: timestamp)
             return try persistBarrierHoldingIOLock(frame: frame, timestamp: timestamp, to: entry) { $0.launching = true }
         }
         resumeWaiters(toResume)
@@ -463,13 +459,35 @@ final class DroneJobStore: @unchecked Sendable {
     func recordProcessGroup(id: DroneJobID, group: DroneProcessGroupRecord) throws {
         let entry = try lookupJob(id: id)
         let toResume: [CheckedContinuation<Void, Never>] = try entry.ioLock.withLock {
-            guard try indexLock.withLock({
-                guard !entry.removed else { throw DroneJobError.jobNotFound }
-                return entry.job.processGroup != group
-            }) else { return [] }
+            guard try indexLock.withLock({ guard !entry.removed else { throw DroneJobError.jobNotFound }; return entry.job.processGroup != group })
+            else { return [] }
             let timestamp = now()
             let frame = DroneJobSidecarCodec.encodeProcessGroupBarrier(group, timestamp: timestamp)
             return try persistBarrierHoldingIOLock(frame: frame, timestamp: timestamp, to: entry) { $0.processGroup = group }
+        }
+        resumeWaiters(toResume)
+    }
+
+    /// Coalesces `launching` + `processGroup` durability barriers into a single
+    /// write + single `F_BARRIERFSYNC` when both transitions can be recorded together.
+    func recordLaunchAndProcessGroup(id: DroneJobID, group: DroneProcessGroupRecord) throws {
+        let entry = try lookupJob(id: id)
+        let toResume: [CheckedContinuation<Void, Never>] = try entry.ioLock.withLock {
+            let needs: (launching: Bool, group: Bool) = try indexLock.withLock {
+                guard !entry.removed else { throw DroneJobError.jobNotFound }
+                return (entry.job.launching != true, entry.job.processGroup != group)
+            }
+            guard needs.launching || needs.group else { return [] }
+            let timestamp = now()
+            var combined = Data()
+            if needs.launching {
+                combined.append(DroneJobSidecarCodec.encodeBarrier(kind: DroneJobSidecarCodec.barrierKindLaunching, timestamp: timestamp))
+            }
+            if needs.group { combined.append(DroneJobSidecarCodec.encodeProcessGroupBarrier(group, timestamp: timestamp)) }
+            return try persistBarrierHoldingIOLock(frame: combined, timestamp: timestamp, to: entry) {
+                if needs.launching { $0.launching = true }
+                if needs.group { $0.processGroup = group }
+            }
         }
         resumeWaiters(toResume)
     }
@@ -777,28 +795,22 @@ private extension DroneJobStore {
         }
     }
 
-    func readRAMEventsLocked(
-        from entry: LiveJob, afterSequence: UInt64, maximumEvents: Int
-    ) -> DroneJobEventPage {
+    func readRAMEventsLocked(from entry: LiveJob, afterSequence: UInt64, maximumEvents: Int) -> DroneJobEventPage {
         let job = entry.job
         var selected: [DroneJobEvent] = []
         let start = firstEventIndex(in: entry, afterSequence: afterSequence)
         let remaining = job.events.count - start
         if remaining > 0 { selected.reserveCapacity(min(maximumEvents, remaining)) }
-        var outputBytes = 0
-        var index = start
+        var outputBytes = 0; var index = start
         while index < job.events.count && selected.count < maximumEvents {
             let event = job.events[index]
             if case .output(let output) = event.payload {
                 guard outputBytes + output.data.count <= DroneLimits.maxReconnectQueueBytes else { break }
                 outputBytes += output.data.count
             }
-            selected.append(event)
-            index += 1
+            selected.append(event); index += 1
         }
-        return DroneJobEventPage(
-            events: selected, latestSequence: job.latestSequence, droppedEventCount: job.droppedEventCount
-        )
+        return DroneJobEventPage(events: selected, latestSequence: job.latestSequence, droppedEventCount: job.droppedEventCount)
     }
 
     func readSpilledEventsHoldingIOLock(
@@ -877,7 +889,7 @@ private extension DroneJobStore {
         defer { if transient { _ = Darwin.close(fd) } }
         try Self.writeAll(frame, to: fd)
         if fsync {
-            guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try Self.syncDescriptor(fd, preferBarrier: true)
             ioMetaLock.withLock { sidecarBarrierFsyncs += 1 }
         }
         entry.sidecarBytes += frame.count
@@ -1097,7 +1109,10 @@ private extension DroneJobStore {
             return record
         }
         guard let entry else { return }
-        try writeAtomically(try Self.makeEncoder().encode(entry), to: unverifiedGroupPath(for: job.id), in: unverifiedGroupsPath)
+        try writeAtomically(
+            try Self.makeEncoder().encode(entry), to: unverifiedGroupPath(for: job.id),
+            in: unverifiedGroupsPath, preferBarrier: false
+        )
     }
 
     func reapLeftoverGroup(_ group: DroneProcessGroupRecord?, launching: Bool) -> Bool {
@@ -1425,7 +1440,9 @@ private extension DroneJobStore {
         ioMetaLock.withLock { canonicalWrites += 1 }
     }
 
-    func writeAtomically(_ data: Data, to destinationPath: String, in directoryPath: String) throws {
+    func writeAtomically(
+        _ data: Data, to destinationPath: String, in directoryPath: String, preferBarrier: Bool = true
+    ) throws {
         try ensurePrivateDirectory(at: directoryPath)
         let counter: UInt64 = ioMetaLock.withLock { tempFileCounter &+= 1; return tempFileCounter }
         let temporaryPath = "\(directoryPath)/.\(counter).tmp"
@@ -1438,16 +1455,23 @@ private extension DroneJobStore {
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         do {
             try Self.writeAll(data, to: fd)
-            guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try Self.syncDescriptor(fd, preferBarrier: preferBarrier)
             _ = Darwin.close(fd); fd = -1
-            guard Darwin.rename(temporaryPath, destinationPath) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
+            guard Darwin.rename(temporaryPath, destinationPath) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
-            if fd >= 0 { _ = Darwin.close(fd) }
-            _ = Darwin.unlink(temporaryPath)
-            throw error
+            if fd >= 0 { _ = Darwin.close(fd) }; _ = Darwin.unlink(temporaryPath); throw error
         }
+    }
+
+    private static func syncDescriptor(_ fd: Int32, preferBarrier: Bool) throws {
+        #if os(macOS)
+        if preferBarrier {
+            if Darwin.fcntl(fd, F_BARRIERFSYNC) == 0 { return }
+            let err = errno
+            guard err == ENOTSUP || err == EINVAL || err == ENOTTY || err == EOPNOTSUPP else { throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO) }
+        }
+        #endif
+        guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     func ensurePrivateDirectory(at path: String) throws {
@@ -1461,26 +1485,11 @@ private extension DroneJobStore {
     func filePath(controllerID: UUID, stem: String) -> String { "\(controllerJobsPath(for: controllerID))/\(stem).json" }
     func sidecarPath(controllerID: UUID, stem: String) -> String { "\(controllerJobsPath(for: controllerID))/\(stem)\(Self.sidecarSuffix)" }
     func editReceiptsPath(for controllerID: UUID) -> String { "\(editReceiptsRootPath)/\(controllerID.uuidString)" }
-    func editReceiptPath(controllerID: UUID, idempotencyKey: String) -> String {
-        "\(editReceiptsPath(for: controllerID))/\(Self.storageStem(for: idempotencyKey)).json"
-    }
-
-    static func ensurePrivateDirectoryPOSIX(atPath path: String) throws {
-        try DroneJobStorePOSIX.ensurePrivateDirectory(atPath: path)
-    }
-    static func createPrivateDirectory(at url: URL) throws {
-        try DroneJobStorePOSIX.createPrivateDirectory(at: url)
-    }
-    static func writeAll(_ data: Data, to descriptor: Int32) throws {
-        try DroneJobStorePOSIX.writeAll(data, to: descriptor)
-    }
-    static func isDirectory(atPath path: String) -> Bool {
-        DroneJobStorePOSIX.isDirectory(atPath: path)
-    }
-    static func listVisibleEntries(atPath path: String) -> [String]? {
-        DroneJobStorePOSIX.listVisibleEntries(atPath: path)
-    }
-    static func readBoundedRegularFile(atPath path: String, maximumBytes: Int) -> Data? {
-        DroneJobStorePOSIX.readBoundedRegularFile(atPath: path, maximumBytes: maximumBytes)
-    }
+    func editReceiptPath(controllerID: UUID, idempotencyKey: String) -> String { "\(editReceiptsPath(for: controllerID))/\(Self.storageStem(for: idempotencyKey)).json" }
+    static func ensurePrivateDirectoryPOSIX(atPath path: String) throws { try DroneJobStorePOSIX.ensurePrivateDirectory(atPath: path) }
+    static func createPrivateDirectory(at url: URL) throws { try DroneJobStorePOSIX.createPrivateDirectory(at: url) }
+    static func writeAll(_ data: Data, to descriptor: Int32) throws { try DroneJobStorePOSIX.writeAll(data, to: descriptor) }
+    static func isDirectory(atPath path: String) -> Bool { DroneJobStorePOSIX.isDirectory(atPath: path) }
+    static func listVisibleEntries(atPath path: String) -> [String]? { DroneJobStorePOSIX.listVisibleEntries(atPath: path) }
+    static func readBoundedRegularFile(atPath path: String, maximumBytes: Int) -> Data? { DroneJobStorePOSIX.readBoundedRegularFile(atPath: path, maximumBytes: maximumBytes) }
 }

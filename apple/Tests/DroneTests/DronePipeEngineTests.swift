@@ -235,6 +235,20 @@ final class DronePipeEngineTests: XCTestCase {
         await engine.closeAll()
     }
 
+    func testShortCommandExitsFastWithout500msReapSleep() async throws {
+        let released = expectation(description: "Short pipe command reaped via EVFILT_PROC without 500ms sleep")
+        let engine = DronePipeEngine(directory: directory, release: { _ in released.fulfill() })
+        let peer = Peer(engine, controller)
+        let started = ContinuousClock.now
+        let id = try await peer.create("printf fast-ok")
+        try await peer.attach(id)
+        try await wait { peer.isFinished }
+        await fulfillment(of: [released], timeout: 2)
+        let elapsed = ContinuousClock.now - started
+        XCTAssertEqual(peer.output, Data("fast-ok".utf8))
+        XCTAssertLessThan(elapsed, .milliseconds(450), "DronePipeProcess should reap via EVFILT_PROC without 500ms sleep (took \(elapsed))")
+    }
+
     func testValidatesPipeMessages() throws {
         func create(_ pipe: String, environment: [String: String] = [:], harness: String? = nil) -> DroneCreateBody {
             DroneCreateBody(workspaceID: DroneWorkspaceIDs.default, environment: environment, columns: 80, rows: 24,

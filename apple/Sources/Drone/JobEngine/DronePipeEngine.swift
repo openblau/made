@@ -379,18 +379,42 @@ actor DronePipeEngine {
     }
 }
 
-/// A shell command in its own process group, with pipes for stdin and stdout.
+/// A shell command in its own process group, with non-blocking `DispatchSource`
+/// pipes for stdin/stdout and `EVFILT_PROC` exit notification (zero `poll()` or
+/// unconditional `Thread.sleep`).
 final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
+    private static let zombieStatus: UInt8 = 5
+
     let processGroup: DroneProcessGroupRecord?
     private let pid: pid_t
     private let input: Int32
     private let output: Int32
-    private let inputQueue = DispatchQueue(label: "app.blau.drone.pipe.input")
-    private let outputQueue = DispatchQueue(label: "app.blau.drone.pipe.output")
+    private let inputQueue: DispatchQueue
+    private let outputQueue: DispatchQueue
+    private let lifecycleQueue: DispatchQueue
+    private let readSource: DispatchSourceRead
+    private let writeSource: DispatchSourceWrite
+    private let processSource: DispatchSourceProcess
+    private let onExitCallback: @Sendable () -> Void
     private let lock = NSLock()
+
     private var closing = false
-    private var inputClosed = false
     private var reaped = false
+    private var exitHandled = false
+    private var closeTimers: [DispatchWorkItem] = []
+
+    // Output state (accessed strictly on `outputQueue`).
+    private var readBuffer: [UInt8] = []
+    private var readSourceSuspended = true
+    private var readSourceCancelled = false
+    private var outputEOF = false
+    private var pendingReadContinuation: CheckedContinuation<Data?, Never>?
+
+    // Input state (accessed strictly on `inputQueue`).
+    private var writeSourceSuspended = true
+    private var writeSourceCancelled = false
+    private var inputClosed = false
+    private var pendingWrite: (data: Data, offset: Int, continuation: CheckedContinuation<Bool, Never>)?
 
     init(command: String, directory: URL, sessionID: UUID? = nil, releaseDirectory: URL? = nil, onExit: @escaping @Sendable () -> Void) throws {
         var stdin: [Int32] = [-1, -1]
@@ -402,7 +426,15 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
         }
         for descriptor in stdin + stdout { _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC) }
         _ = fcntl(stdin[1], F_SETNOSIGPIPE, 1)
-        _ = fcntl(stdin[1], F_SETFL, O_NONBLOCK)
+        let inFlags = fcntl(stdin[1], F_GETFL)
+        let outFlags = fcntl(stdout[0], F_GETFL)
+        guard inFlags >= 0, outFlags >= 0,
+              fcntl(stdin[1], F_SETFL, inFlags | O_NONBLOCK) >= 0,
+              fcntl(stdout[0], F_SETFL, outFlags | O_NONBLOCK) >= 0
+        else {
+            (stdin + stdout).forEach { Darwin.close($0) }
+            throw DroneTerminalError.processFailed
+        }
 
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
@@ -454,9 +486,55 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
         pid = child
         input = stdin[1]
         output = stdout[0]
-        DroneProcessWorkerPool.io.submit { [self] in
-            reap()
-            onExit()
+        onExitCallback = onExit
+        inputQueue = DispatchQueue(label: "app.blau.drone.pipe.input.\(child)")
+        outputQueue = DispatchQueue(label: "app.blau.drone.pipe.output.\(child)")
+        lifecycleQueue = DispatchQueue(label: "app.blau.drone.pipe.lifecycle.\(child)")
+        readSource = DispatchSource.makeReadSource(fileDescriptor: stdout[0], queue: outputQueue)
+        writeSource = DispatchSource.makeWriteSource(fileDescriptor: stdin[1], queue: inputQueue)
+        processSource = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: lifecycleQueue)
+
+        let outFD = stdout[0]
+        readSource.setCancelHandler { Darwin.close(outFD) }
+        readSource.setEventHandler { [weak self] in self?.handleReadableOnOutputQueue() }
+
+        let inFD = stdin[1]
+        writeSource.setCancelHandler { Darwin.close(inFD) }
+        writeSource.setEventHandler { [weak self] in self?.handleWritableOnInputQueue() }
+
+        // Strongly retains `self` until `handleProcessExit()` cancels and clears the handler,
+        // ensuring the child is always reaped and `onExit` always runs.
+        processSource.setEventHandler { [self] in
+            self.handleProcessExit()
+        }
+        processSource.resume()
+
+        // Guard against the race where a short-lived child exits before kqueue attaches.
+        let childPID = child
+        lifecycleQueue.async { [self] in
+            var info = siginfo_t()
+            if Darwin.waitid(P_PID, id_t(childPID), &info, WEXITED | WNOHANG | WNOWAIT) == 0, info.si_pid == childPID {
+                self.handleProcessExit()
+            }
+        }
+    }
+
+    deinit {
+        if !readSourceCancelled {
+            readSourceCancelled = true
+            readSource.cancel()
+            if readSourceSuspended {
+                readSourceSuspended = false
+                readSource.resume()
+            }
+        }
+        if !writeSourceCancelled {
+            writeSourceCancelled = true
+            writeSource.cancel()
+            if writeSourceSuspended {
+                writeSourceSuspended = false
+                writeSource.resume()
+            }
         }
     }
 
@@ -464,50 +542,60 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
     func read() async -> Data? {
         await withCheckedContinuation { continuation in
             outputQueue.async { [self] in
-                var buffer = [UInt8](repeating: 0, count: DroneLimits.maxOutputChunkBytes)
-                var count = -1
-                while !isClosing {
-                    var ready = pollfd(fd: output, events: Int16(POLLIN), revents: 0)
-                    guard poll(&ready, 1, 250) > 0 else { continue }
-                    count = Darwin.read(output, &buffer, buffer.count)
-                    if count >= 0 || errno != EINTR { break }
+                if outputEOF || isClosing {
+                    finishOutputOnOutputQueue()
+                    continuation.resume(returning: nil)
+                    return
                 }
-                guard count > 0 else {
-                    Darwin.close(output)
-                    return continuation.resume(returning: nil)
+                let (data, hitEOF) = drainOutputOnOutputQueue()
+                if !data.isEmpty {
+                    if hitEOF { finishOutputOnOutputQueue() }
+                    continuation.resume(returning: data)
+                    return
                 }
-                continuation.resume(returning: Data(buffer[0..<count]))
+                if hitEOF {
+                    finishOutputOnOutputQueue()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                pendingReadContinuation = continuation
+                if readSourceSuspended && !readSourceCancelled {
+                    readSourceSuspended = false
+                    readSource.resume()
+                }
             }
         }
     }
 
-    /// Whether the program took all of `data`; waits while it is busy.
+    /// Whether the program took all of `data`; waits via `DispatchSourceWrite` while busy.
     func write(_ data: Data) async -> Bool {
-        await withCheckedContinuation { continuation in
+        guard !data.isEmpty else { return true }
+        return await withCheckedContinuation { continuation in
             inputQueue.async { [self] in
-                let written = data.withUnsafeBytes { raw in
-                    var offset = 0
-                    while offset < raw.count {
-                        guard !isClosing else { return false }
-                        let count = Darwin.write(input, raw.baseAddress! + offset, raw.count - offset)
-                        if count > 0 { offset += count; continue }
-                        guard errno == EAGAIN || errno == EINTR else { return false }
-                        var ready = pollfd(fd: input, events: Int16(POLLOUT), revents: 0)
-                        _ = poll(&ready, 1, 250)
-                    }
-                    return true
+                guard !inputClosed, !isClosing else {
+                    continuation.resume(returning: false)
+                    return
                 }
-                continuation.resume(returning: written)
+                switch writeNonBlockingOnInputQueue(data, offset: 0) {
+                case .completed:
+                    continuation.resume(returning: true)
+                case .failed:
+                    continuation.resume(returning: false)
+                case .wouldBlock(let nextOffset):
+                    pendingWrite = (data, nextOffset, continuation)
+                    if writeSourceSuspended && !writeSourceCancelled {
+                        writeSourceSuspended = false
+                        writeSource.resume()
+                    }
+                }
             }
         }
     }
 
     func closeInput() {
-        let first = lock.withLock {
-            defer { inputClosed = true }
-            return !inputClosed
+        inputQueue.async { [self] in
+            finishInputOnInputQueue()
         }
-        if first { inputQueue.async { [self] in Darwin.close(input) } }
     }
 
     /// Ends stdin first so the program can finish on its own, then stops it
@@ -519,30 +607,264 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
         }
         guard first else { return }
         closeInput()
+        outputQueue.async { [self] in
+            finishOutputOnOutputQueue()
+            if let pending = pendingReadContinuation {
+                pendingReadContinuation = nil
+                pending.resume(returning: nil)
+            }
+        }
+        var items: [DispatchWorkItem] = []
         for (delay, signal) in [(1.0, SIGTERM), (3.0, SIGKILL)] {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in signalGroup(signal) }
+            let item = DispatchWorkItem { [self] in signalGroup(signal) }
+            items.append(item)
+            lifecycleQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+        lock.withLock {
+            if reaped {
+                items.forEach { $0.cancel() }
+            } else {
+                closeTimers.append(contentsOf: items)
+            }
         }
     }
 
     private var isClosing: Bool { lock.withLock { closing } }
 
-    private func signalGroup(_ signal: Int32) {
-        // The PID cannot be reused until `reap` collects it.
-        lock.withLock { if !reaped { kill(-pid, signal) } }
+    // MARK: - Non-Blocking Output (`outputQueue`)
+
+    private func handleReadableOnOutputQueue() {
+        if !readSourceSuspended && !readSourceCancelled {
+            readSourceSuspended = true
+            readSource.suspend()
+        }
+        guard let continuation = pendingReadContinuation else { return }
+        if outputEOF || isClosing {
+            pendingReadContinuation = nil
+            finishOutputOnOutputQueue()
+            continuation.resume(returning: nil)
+            return
+        }
+        let (data, hitEOF) = drainOutputOnOutputQueue()
+        if !data.isEmpty {
+            pendingReadContinuation = nil
+            if hitEOF { finishOutputOnOutputQueue() }
+            continuation.resume(returning: data)
+        } else if hitEOF {
+            pendingReadContinuation = nil
+            finishOutputOnOutputQueue()
+            continuation.resume(returning: nil)
+        } else if readSourceSuspended && !readSourceCancelled {
+            readSourceSuspended = false
+            readSource.resume()
+        }
     }
 
-    private func reap() {
-        var info = siginfo_t()
-        while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) < 0, errno == EINTR {}
-        // A leftover child would hold stdout open and hide that the program ended.
-        signalGroup(SIGTERM)
-        Thread.sleep(forTimeInterval: 0.5)
-        signalGroup(SIGKILL)
-        lock.withLock {
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) < 0, errno == EINTR {}
-            reaped = true
+    private func drainOutputOnOutputQueue() -> (data: Data, hitEOF: Bool) {
+        let maxChunk = DroneLimits.maxOutputChunkBytes
+        if readBuffer.count < maxChunk {
+            readBuffer = [UInt8](repeating: 0, count: maxChunk)
         }
+        var total = 0
+        var hitEOF = false
+        readBuffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            while total < maxChunk {
+                let n = Darwin.read(output, base.advanced(by: total), maxChunk - total)
+                if n > 0 {
+                    total += n
+                } else if n == 0 {
+                    hitEOF = true
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else {
+                    hitEOF = true
+                    break
+                }
+            }
+        }
+        guard total > 0 else { return (Data(), hitEOF) }
+        let chunk = readBuffer.withUnsafeBytes { raw -> Data in
+            guard let base = raw.baseAddress else { return Data() }
+            return Data(bytes: base, count: total)
+        }
+        return (chunk, hitEOF)
+    }
+
+    private func finishOutputOnOutputQueue() {
+        outputEOF = true
+        readBuffer.removeAll(keepingCapacity: false)
+        guard !readSourceCancelled else { return }
+        readSourceCancelled = true
+        readSource.cancel()
+        if readSourceSuspended {
+            readSourceSuspended = false
+            readSource.resume()
+        }
+    }
+
+    // MARK: - Non-Blocking Input (`inputQueue`)
+
+    private enum WriteOutcome { case completed, failed, wouldBlock(Int) }
+
+    private func writeNonBlockingOnInputQueue(_ data: Data, offset startOffset: Int) -> WriteOutcome {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return .completed }
+            var offset = startOffset
+            while offset < raw.count {
+                if inputClosed || isClosing { return .failed }
+                let written = Darwin.write(input, base.advanced(by: offset), raw.count - offset)
+                if written > 0 {
+                    offset += written
+                    continue
+                }
+                if written < 0 && errno == EINTR { continue }
+                if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return .wouldBlock(offset)
+                }
+                return .failed
+            }
+            return .completed
+        }
+    }
+
+    private func handleWritableOnInputQueue() {
+        if !writeSourceSuspended && !writeSourceCancelled {
+            writeSourceSuspended = true
+            writeSource.suspend()
+        }
+        guard let pending = pendingWrite else { return }
+        if inputClosed || isClosing {
+            pendingWrite = nil
+            pending.continuation.resume(returning: false)
+            return
+        }
+        switch writeNonBlockingOnInputQueue(pending.data, offset: pending.offset) {
+        case .completed:
+            pendingWrite = nil
+            pending.continuation.resume(returning: true)
+        case .failed:
+            pendingWrite = nil
+            pending.continuation.resume(returning: false)
+        case .wouldBlock(let nextOffset):
+            pendingWrite = (pending.data, nextOffset, pending.continuation)
+            if writeSourceSuspended && !writeSourceCancelled {
+                writeSourceSuspended = false
+                writeSource.resume()
+            }
+        }
+    }
+
+    private func finishInputOnInputQueue() {
+        inputClosed = true
+        if let pending = pendingWrite {
+            pendingWrite = nil
+            pending.continuation.resume(returning: false)
+        }
+        guard !writeSourceCancelled else { return }
+        writeSourceCancelled = true
+        writeSource.cancel()
+        if writeSourceSuspended {
+            writeSourceSuspended = false
+            writeSource.resume()
+        }
+    }
+
+    // MARK: - Event-Driven EVFILT_PROC Exit & Bounded Group Reaping
+
+    private func signalGroup(_ signal: Int32) {
+        // The PID cannot be reused until `reap` collects it.
+        lock.withLock { if !reaped { _ = Darwin.kill(-pid, signal) } }
+    }
+
+    private func handleProcessExit() {
+        let shouldHandle: Bool = lock.withLock {
+            guard !exitHandled else { return false }
+            exitHandled = true
+            return true
+        }
+        guard shouldHandle else { return }
+        processSource.setEventHandler(handler: nil)
+        processSource.cancel()
+
+        // Fast path: if no live grandchildren remain in the process group, reap immediately
+        // without sleeping 500ms or touching the blocking I/O worker pool.
+        if !Self.hasLiveNonLeaderGroupMembers(pgid: pid, leader: pid) {
+            reapLeaderAndFinish()
+            return
+        }
+
+        // Slow path: a leftover child could hold stdout open and hide that the leader ended.
+        // Signal SIGTERM and wait up to 500ms (exiting immediately as soon as survivors finish),
+        // then escalate to SIGKILL before reaping the leader.
+        signalGroup(SIGTERM)
+        DroneProcessWorkerPool.io.submit { [self] in
+            let deadline = ContinuousClock.now + .milliseconds(500)
+            while Self.hasLiveNonLeaderGroupMembers(pgid: pid, leader: pid) {
+                if ContinuousClock.now >= deadline { break }
+                usleep(10_000)
+            }
+            if Self.hasLiveNonLeaderGroupMembers(pgid: pid, leader: pid) {
+                signalGroup(SIGKILL)
+            }
+            reapLeaderAndFinish()
+        }
+    }
+
+    private func reapLeaderAndFinish() {
+        let deadline = ContinuousClock.now + .milliseconds(200)
+        var spins = 0
+        while true {
+            var status: Int32 = 0
+            var rc: pid_t
+            repeat {
+                rc = Darwin.waitpid(pid, &status, WNOHANG)
+            } while rc < 0 && errno == EINTR
+            if rc == pid || (rc < 0 && errno == ECHILD) { break }
+            if ContinuousClock.now >= deadline {
+                // Final blocking fallback if kernel hasn't completed zombie transition.
+                while Darwin.waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+                break
+            }
+            spins += 1
+            if spins < 16 { sched_yield() } else { usleep(1_000) }
+        }
+        let timersToCancel: [DispatchWorkItem] = lock.withLock {
+            reaped = true
+            let items = closeTimers
+            closeTimers.removeAll(keepingCapacity: false)
+            return items
+        }
+        timersToCancel.forEach { $0.cancel() }
+        onExitCallback()
+    }
+
+    private static func hasLiveNonLeaderGroupMembers(pgid: pid_t, leader: pid_t) -> Bool {
+        guard pgid > 1 else { return false }
+        var pids = [pid_t](repeating: 0, count: 64)
+        let bytes = pids.withUnsafeMutableBytes { buf in
+            proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(bitPattern: pgid), buf.baseAddress, Int32(buf.count))
+        }
+        guard bytes > 0 else { return false }
+        let count = min(pids.count, Int(bytes) / MemoryLayout<pid_t>.stride)
+        let selfPID = getpid()
+        for idx in 0 ..< count {
+            let member = pids[idx]
+            guard member > 1, member != leader, member != selfPID else { continue }
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.size
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, member]
+            if Darwin.sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0,
+               size == MemoryLayout<kinfo_proc>.size,
+               info.kp_proc.p_pid == member,
+               UInt8(bitPattern: info.kp_proc.p_stat) != zombieStatus {
+                return true
+            }
+        }
+        return false
     }
 
     private static func environment() -> [String: String] {
