@@ -27,6 +27,7 @@ enum DroneProtocol {
     static let flowV2Capability = "flow.v2"
     static let syncWindowCapability = "toolSync.window.v1"
     static let execV1Capability = "exec.v1"
+    static let displayV1Capability = "display.v1"
     static let harnessCapabilityPrefix = "harness:"
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
@@ -58,8 +59,12 @@ enum DroneProtocol {
         syncWindowCapability, syncLZFSECapability, syncCleanCapability,
         transferCapability, transferV2Capability, execV1Capability,
     ] + {
-        if #available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *) { return ["mlkem768.v1"] }
-        return []
+        var extra: [String] = []
+        #if os(macOS)
+        extra.append(displayV1Capability)
+        #endif
+        if #available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *) { extra.append("mlkem768.v1") }
+        return extra
     }()
 }
 
@@ -272,6 +277,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case toolSyncResult
     case benchmarkProbe
     case benchmarkAck
+    case displayResize, displayResizeResult
     case harvestReady
     case requestToolLease
     case toolLeaseGranted
@@ -335,6 +341,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case toolSyncResult(DroneToolSyncResult)
         case benchmarkProbe(DroneBenchmarkProbeRequest)
         case benchmarkAck(DroneBenchmarkProbeAck)
+        case displayResize(DroneDisplayResizeRequest)
+        case displayResizeResult(DroneDisplayResizeResult)
         case harvestReady(DroneHarvestArtifact)
         case requestToolLease(DroneToolLeaseRequestBody)
         case toolLeaseGranted(DroneToolLeaseGrantedBody)
@@ -434,6 +442,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .event: body = .event(try container.decode(DroneWireEvent.self, forKey: .body))
         case .windowUpdate: body = .windowUpdate(try container.decode(Int.self, forKey: .body))
         case .benchmarkAck: body = .benchmarkAck(try container.decode(DroneBenchmarkProbeAck.self, forKey: .body))
+        case .displayResize: body = .displayResize(try container.decode(DroneDisplayResizeRequest.self, forKey: .body))
+        case .displayResizeResult: body = .displayResizeResult(try container.decode(DroneDisplayResizeResult.self, forKey: .body))
         case .harvestReady: body = .harvestReady(try container.decode(DroneHarvestArtifact.self, forKey: .body))
         case .requestToolLease: body = .requestToolLease(try container.decode(DroneToolLeaseRequestBody.self, forKey: .body))
         case .toolLeaseGranted: body = .toolLeaseGranted(try container.decode(DroneToolLeaseGrantedBody.self, forKey: .body))
@@ -504,6 +514,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .event(let value): try container.encode(value, forKey: .body)
         case .windowUpdate(let bytes): try container.encode(bytes, forKey: .body)
         case .benchmarkAck(let value): try container.encode(value, forKey: .body)
+        case .displayResize(let value): try container.encode(value, forKey: .body)
+        case .displayResizeResult(let value): try container.encode(value, forKey: .body)
         case .harvestReady(let value): try container.encode(value, forKey: .body)
         case .requestToolLease(let value): try container.encode(value, forKey: .body)
         case .toolLeaseGranted(let value): try container.encode(value, forKey: .body)
@@ -619,6 +631,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   case .benchmarkAck(let value) = body
             else { throw DroneProtocolError.malformedMessage }
             try DroneToolValidation.validate(benchmarkAck: value)
+        case .displayResize, .displayResizeResult:
+            try validateDisplayResize()
         case .harvestReady:
             guard requestID == nil, sessionID != nil, idempotencyKey == nil,
                   case .harvestReady(let value) = body
@@ -1435,54 +1449,33 @@ enum DroneWire {
         private var readOffset = 0
         let maxBufferedBytes: Int
 
-        var buffer: Data {
-            readOffset == 0 ? storage : Data(storage[readOffset...])
-        }
-
-        init(maxBufferedBytes: Int = DroneLimits.maxFrameBytes + DroneWire.headerSize) {
-            self.maxBufferedBytes = maxBufferedBytes
-        }
+        var buffer: Data { readOffset == 0 ? storage : Data(storage[readOffset...]) }
+        init(maxBufferedBytes: Int = DroneLimits.maxFrameBytes + DroneWire.headerSize) { self.maxBufferedBytes = maxBufferedBytes }
 
         mutating func append(_ incoming: Data) -> Result<[Data], DroneProtocolError> {
             let unconsumed = storage.count - readOffset
             let (newCount, overflow) = unconsumed.addingReportingOverflow(incoming.count)
             guard !overflow, newCount <= maxBufferedBytes else {
-                storage.removeAll(keepingCapacity: false)
-                readOffset = 0
-                return .failure(.messageTooLarge)
+                storage.removeAll(keepingCapacity: false); readOffset = 0; return .failure(.messageTooLarge)
             }
-            if readOffset > 0 && unconsumed == 0 {
-                storage.removeAll(keepingCapacity: true)
-                readOffset = 0
-            }
+            if readOffset > 0 && unconsumed == 0 { storage.removeAll(keepingCapacity: true); readOffset = 0 }
             storage.append(incoming)
             var records: [Data] = []
             while storage.count - readOffset >= DroneWire.headerSize {
-                let rawLength = (UInt32(storage[readOffset]) << 24)
-                    | (UInt32(storage[readOffset + 1]) << 16)
-                    | (UInt32(storage[readOffset + 2]) << 8)
-                    | UInt32(storage[readOffset + 3])
-                guard rawLength > 0,
-                      let length = Int(exactly: rawLength),
-                      length <= DroneLimits.maxFrameBytes
-                else {
-                    storage.removeAll(keepingCapacity: false)
-                    readOffset = 0
-                    return .failure(.messageTooLarge)
+                let rawLength = (UInt32(storage[readOffset]) << 24) | (UInt32(storage[readOffset + 1]) << 16)
+                    | (UInt32(storage[readOffset + 2]) << 8) | UInt32(storage[readOffset + 3])
+                guard rawLength > 0, let length = Int(exactly: rawLength), length <= DroneLimits.maxFrameBytes else {
+                    storage.removeAll(keepingCapacity: false); readOffset = 0; return .failure(.messageTooLarge)
                 }
                 let total = DroneWire.headerSize + length
                 guard storage.count - readOffset >= total else { break }
-                let payloadStart = readOffset + DroneWire.headerSize
-                let payloadEnd = readOffset + total
-                records.append(storage.subdata(in: payloadStart ..< payloadEnd))
-                readOffset = payloadEnd
+                records.append(storage.subdata(in: (readOffset + DroneWire.headerSize) ..< (readOffset + total)))
+                readOffset += total
             }
             if readOffset == storage.count {
-                storage.removeAll(keepingCapacity: true)
-                readOffset = 0
+                storage.removeAll(keepingCapacity: true); readOffset = 0
             } else if readOffset >= 65_536 {
-                storage.removeSubrange(0 ..< readOffset)
-                readOffset = 0
+                storage.removeSubrange(0 ..< readOffset); readOffset = 0
             }
             return .success(records)
         }

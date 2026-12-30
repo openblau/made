@@ -911,7 +911,7 @@ final class DroneWorkerIngressScheduler<ConnectionID: Hashable & Sendable, Event
             return .io(key: nil)
         case .toolEdit:
             return .io(key: envelope.lease.map { .workspace($0.workspaceID.uuidString) })
-        case .toolRead, .portForwardOpen, .ports, .execStart, .execProbe, .resumeRecords:
+        case .toolRead, .portForwardOpen, .ports, .execStart, .execProbe, .resumeRecords, .displayResize:
             return .io(key: nil)
         case .toolRun, .toolDiff, .create:
             return .io(key: envelope.idempotencyKey.map { .idempotency($0) })

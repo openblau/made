@@ -50,6 +50,7 @@ enum VNCPreferences {
     private static let clipboardPrefix = "vnc.clipboard."
     private static let autoConnectPrefix = "vnc.autoConnect."
     private static let highPerformancePrefix = "vnc.highPerformance."
+    private static let dynamicModePrefix = "vnc.dynamicMode."
 
     static func isClipboardRedirectionEnabled(id: UUID, defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: clipboardPrefix + id.uuidString)
@@ -99,10 +100,25 @@ enum VNCPreferences {
         defaults.set(enabled, forKey: highPerformancePrefix + id.uuidString)
     }
 
+    /// Whether Dynamic mode (dynamic resolution / pane-fit scaling) is enabled
+    /// for this connection. Defaults to on so remote screens adapt to the card.
+    static func isDynamicModeEnabled(id: UUID, defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: dynamicModePrefix + id.uuidString) as? Bool ?? true
+    }
+
+    static func setDynamicModeEnabled(
+        _ enabled: Bool,
+        id: UUID,
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.set(enabled, forKey: dynamicModePrefix + id.uuidString)
+    }
+
     static func remove(id: UUID, defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: clipboardPrefix + id.uuidString)
         defaults.removeObject(forKey: autoConnectPrefix + id.uuidString)
         defaults.removeObject(forKey: highPerformancePrefix + id.uuidString)
+        defaults.removeObject(forKey: dynamicModePrefix + id.uuidString)
     }
 }
 

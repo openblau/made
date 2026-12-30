@@ -16,8 +16,10 @@ import AppKit
 final class RemoteDesktopViewer: NSView {
     private let coordinator = Coordinator()
     private let framebufferContainer = RemoteFramebufferContainerView()
+    private weak var session: RemoteDesktopSession?
 
     init(session: RemoteDesktopSession, framebufferGeneration: Int, onActivate: @escaping () -> Void = {}) {
+        self.session = session
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
@@ -32,9 +34,31 @@ final class RemoteDesktopViewer: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func layout() {
+        super.layout()
+        reportViewportSize()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        reportViewportSize()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        reportViewportSize()
+    }
+
+    private func reportViewportSize() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        session?.updateViewportSize(bounds.size, backingScaleFactor: scale)
+    }
+
     func update(generation: Int, onActivate: @escaping () -> Void) {
         framebufferContainer.onActivate = onActivate
         coordinator.sync(generation: generation)
+        reportViewportSize()
     }
 
     func detach() {
@@ -51,6 +75,7 @@ final class RemoteDesktopViewer: NSView {
     final class Coordinator {
         private weak var container: NSView?
         private var session: RemoteDesktopSession?
+        private var scrollView: NSScrollView?
         private var framebufferView: VNCCAFramebufferView?
         private var installedGeneration: Int?
 
@@ -75,16 +100,37 @@ final class RemoteDesktopViewer: NSView {
 
             removeFramebufferView()
 
-            let view = VNCCAFramebufferView(
-                frame: container.bounds,
-                framebuffer: framebuffer,
-                connection: connection,
-                connectionDelegate: connectionDelegate
-            )
-            view.autoresizingMask = [.width, .height]
-            container.addSubview(view)
-            (container as? RemoteFramebufferContainerView)?.framebufferView = view
-            framebufferView = view
+            if connection.settings.isScalingEnabled {
+                let view = VNCCAFramebufferView(
+                    frame: container.bounds,
+                    framebuffer: framebuffer,
+                    connection: connection,
+                    connectionDelegate: connectionDelegate
+                )
+                view.autoresizingMask = [.width, .height]
+                container.addSubview(view)
+                (container as? RemoteFramebufferContainerView)?.framebufferView = view
+                framebufferView = view
+            } else {
+                let scroll = NSScrollView(frame: container.bounds)
+                scroll.autoresizingMask = [.width, .height]
+                scroll.drawsBackground = false
+                scroll.hasVerticalScroller = true
+                scroll.hasHorizontalScroller = true
+                scroll.autohidesScrollers = true
+                scroll.contentView = VNCCenteringClipView()
+                let view = VNCCAFramebufferView(
+                    frame: CGRect(origin: .zero, size: framebuffer.size.cgSize),
+                    framebuffer: framebuffer,
+                    connection: connection,
+                    connectionDelegate: connectionDelegate
+                )
+                scroll.documentView = view
+                container.addSubview(scroll)
+                (container as? RemoteFramebufferContainerView)?.framebufferView = view
+                scrollView = scroll
+                framebufferView = view
+            }
             installedGeneration = generation
             // VNCCAFramebufferView takes focus on mouse-down. Mounting another
             // screen in a group must not steal input from the current machine.
@@ -105,6 +151,8 @@ final class RemoteDesktopViewer: NSView {
             // delegate goes nil and every status callback stops arriving.
             session?.restoreConnectionDelegate()
             framebufferView.removeFromSuperview()
+            scrollView?.removeFromSuperview()
+            scrollView = nil
             self.framebufferView = nil
             installedGeneration = nil
         }

@@ -13,6 +13,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneDisplayMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneHarnessCatalog.swift" \

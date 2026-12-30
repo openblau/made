@@ -99,8 +99,19 @@ final class RemoteDesktopSession {
     @ObservationIgnored private var shouldSavePassword = false
     @ObservationIgnored private var connectionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardInput = RemoteDesktopKeyboardInput()
+    @ObservationIgnored private var host = ""
+    @ObservationIgnored private var nickname = ""
+    @ObservationIgnored private(set) var isDynamicModeEnabled = true
+    @ObservationIgnored private lazy var dynamicResolution = RemoteDesktopDynamicResolutionCoordinator(
+        debounceDuration: dynamicResizeDebounce,
+        droneClient: droneDisplayClient
+    ) { [weak self] width, height in
+        self?.activeConnection?.requestDesktopSize(width: width, height: height) == true
+    }
     private let timeout: Duration
     private let authenticationTimeout: Duration
+    private let dynamicResizeDebounce: Duration
+    private let droneDisplayClient: any RemoteDesktopDroneDisplayClient
     /// Incremented per connect attempt. Late delegate callbacks from a torn-down
     /// attempt carry a stale token and are ignored, so a dying connection can't
     /// stamp `.failed` over a newer one.
@@ -109,11 +120,15 @@ final class RemoteDesktopSession {
     init(
         connectionID: UUID,
         timeout: Duration = RemoteDesktopSession.connectionTimeout,
-        authenticationTimeout: Duration = RemoteDesktopSession.authenticationTimeout
+        authenticationTimeout: Duration = RemoteDesktopSession.authenticationTimeout,
+        dynamicResizeDebounce: Duration = RemoteDesktopDynamicResolutionPolicy.defaultDebounceDuration,
+        droneDisplayClient: any RemoteDesktopDroneDisplayClient = LiveRemoteDesktopDroneDisplayClient.shared
     ) {
         self.connectionID = connectionID
         self.timeout = timeout
         self.authenticationTimeout = authenticationTimeout
+        self.dynamicResizeDebounce = dynamicResizeDebounce
+        self.droneDisplayClient = droneDisplayClient
     }
 
     /// True while the socket is worth keeping — used by the idle sweep.
@@ -181,7 +196,8 @@ final class RemoteDesktopSession {
         host: String,
         port: Int,
         isClipboardRedirectionEnabled: Bool,
-        isHighPerformanceEnabled: Bool
+        isHighPerformanceEnabled: Bool,
+        isDynamicModeEnabled: Bool = true
     ) -> VNCConnection.Settings {
         let frameEncodings: [VNCFrameEncodingType] = isHighPerformanceEnabled
             ? [.zrle, .tight, .zlib, .hextile, .coRRE, .rre]
@@ -191,7 +207,7 @@ final class RemoteDesktopSession {
             hostname: host,
             port: UInt16(clamping: port),
             isShared: true,
-            isScalingEnabled: true,
+            isScalingEnabled: isDynamicModeEnabled,
             useDisplayLink: isHighPerformanceEnabled,
             inputMode: .forwardKeyboardShortcutsEvenIfInUseLocally,
             isClipboardRedirectionEnabled: isClipboardRedirectionEnabled,
@@ -207,13 +223,18 @@ final class RemoteDesktopSession {
         password: String,
         savePasswordOnSuccess: Bool,
         isClipboardRedirectionEnabled: Bool,
-        isHighPerformanceEnabled: Bool = false
+        isHighPerformanceEnabled: Bool = false,
+        isDynamicModeEnabled: Bool = true,
+        nickname: String = ""
     ) {
         teardown(resettingStatusTo: nil)
         credentialRejected = false
         shouldReconnectOnForeground = false
         hadPasswordAtConnect = !password.isEmpty
 
+        self.host = host
+        self.nickname = nickname
+        self.isDynamicModeEnabled = isDynamicModeEnabled
         self.password = password
         shouldSavePassword = savePasswordOnSuccess
         attempt += 1
@@ -222,7 +243,8 @@ final class RemoteDesktopSession {
             host: host,
             port: port,
             isClipboardRedirectionEnabled: isClipboardRedirectionEnabled,
-            isHighPerformanceEnabled: isHighPerformanceEnabled
+            isHighPerformanceEnabled: isHighPerformanceEnabled,
+            isDynamicModeEnabled: isDynamicModeEnabled
         )
 
         // A fresh relay per attempt: its credentials are set at construction and
@@ -231,6 +253,16 @@ final class RemoteDesktopSession {
         let relay = StatusRelay(session: self, attempt: attempt, username: username, password: password)
         let connection = VNCConnection(settings: settings)
         connection.delegate = relay
+        let attemptToken = attempt
+        connection.onExtendedDesktopSizeChanged = { [weak self] isSupported, isProhibited in
+            Task { @MainActor [weak self] in
+                self?.handleExtendedDesktopSizeChanged(
+                    isSupported: isSupported,
+                    isProhibited: isProhibited,
+                    attempt: attemptToken
+                )
+            }
+        }
 
         self.relay = relay
         self.connection = connection
@@ -241,6 +273,27 @@ final class RemoteDesktopSession {
             "The connection timed out. Check that the computer is awake, reachable, and has Screen Sharing enabled, then try again."
         )
         connection.connect()
+    }
+
+    func updateViewportSize(_ pointSize: CGSize, backingScaleFactor: CGFloat) {
+        dynamicResolution.noteViewportSize(
+            pointSize,
+            backingScaleFactor: backingScaleFactor,
+            isEnabled: isDynamicModeEnabled,
+            isConnected: status == .connected,
+            host: host,
+            nickname: nickname
+        )
+    }
+
+    private func handleExtendedDesktopSizeChanged(isSupported: Bool, isProhibited: Bool, attempt token: Int) {
+        guard token == attempt, isSupported, !isProhibited else { return }
+        dynamicResolution.noteRFBCapabilityAvailable(
+            isEnabled: isDynamicModeEnabled,
+            isConnected: status == .connected,
+            host: host,
+            nickname: nickname
+        )
     }
 
     fileprivate func beginAuthentication(attempt token: Int) -> Bool {
@@ -355,6 +408,7 @@ final class RemoteDesktopSession {
                     return true
                 }
             }
+            dynamicResolution.noteConnected(isEnabled: isDynamicModeEnabled, host: host, nickname: nickname)
         case .connecting:
             // A delayed progress callback must not reopen the spinner after
             // success, when its deadline has already been cancelled.
@@ -368,6 +422,7 @@ final class RemoteDesktopSession {
         // Invalidate in-flight callbacks before dropping the connection.
         attempt += 1
         shouldReconnectOnForeground = false
+        dynamicResolution.resetAndRestoreIfNeeded()
         keyboardInput.endSession()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
@@ -380,6 +435,7 @@ final class RemoteDesktopSession {
         if let newStatus { status = newStatus }
         // RoyalVNCKit cancels its NWConnection synchronously without waiting
         // for the peer. Detach first so cancellation cannot revive the UI.
+        oldConnection?.onExtendedDesktopSizeChanged = nil
         oldConnection?.delegate = nil
         oldConnection?.disconnect()
     }

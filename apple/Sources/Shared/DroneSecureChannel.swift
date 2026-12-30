@@ -661,7 +661,7 @@ struct DroneMuxScheduler {
              .toolCancel, .execCancel, .execClose, .transferCancel,
              .acknowledge, .ack, .toolSyncChunkAck:
             return 0
-        case .resize, .fastCommand, .execInput, .execResize:
+        case .resize, .fastCommand, .execInput, .execResize, .displayResize:
             return 1
         case .input:
             if case .input(let input) = envelope.body, input.offset != nil { return 3 }

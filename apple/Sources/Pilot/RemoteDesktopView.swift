@@ -401,6 +401,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
     private let save = RRSwitch("Save password")
     private let automatic = RRSwitch("Connect automatically")
     private let highPerformance = RRSwitch("High Performance")
+    private let dynamicMode = RRSwitch("Dynamic mode")
     private let clipboard = RemoteTabStopCheckbox(checkboxWithTitle: "Share clipboard", target: nil, action: nil)
     private let reconnect = RRButton("Reconnect", action: {})
     private weak var signInSymbol: NSImageView?
@@ -446,6 +447,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         save.isEnabled = isLive
         automatic.isEnabled = isLive
         highPerformance.isEnabled = isLive
+        dynamicMode.isEnabled = isLive
         clipboard.isEnabled = isLive
         reconnect.isEnabled = isLive
         password.target = self
@@ -458,12 +460,16 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         highPerformance.action = #selector(highPerformanceChanged)
         highPerformance.toolTip = "Use display-link frame pacing and ZRLE encoding for smoother motion."
         highPerformance.state = isLive && VNCPreferences.isHighPerformanceEnabled(id: connection.id) ? .on : .off
+        dynamicMode.target = self
+        dynamicMode.action = #selector(dynamicModeChanged)
+        dynamicMode.toolTip = "Adapt remote display sizing to this pane when supported, scaling to fit. Turn off for 1:1 actual size."
+        dynamicMode.state = !isLive || VNCPreferences.isDynamicModeEnabled(id: connection.id) ? .on : .off
         clipboard.target = self
         clipboard.action = #selector(clipboardChanged)
         clipboard.toolTip = "⌘V types your Mac clipboard text into this computer. VNC servers that sync clipboards can also read and replace your Mac clipboard after a reconnect."
         clipboard.state = isLive && VNCPreferences.isClipboardRedirectionEnabled(id: connection.id) ? .on : .off
         reconnect.perform = { [weak self] in self?.reconnectSession() }
-        let footer = RRUI.stack([clipboard, RRUI.spacer(), status, reconnect], axis: .horizontal)
+        let footer = RRUI.stack([status, reconnect, RRUI.spacer(), clipboard], axis: .horizontal)
         footer.setAccessibilityIdentifier("remote.card.footer")
         footer.edgeInsets = NSEdgeInsets(top: 6, left: PilotPageLayout.margin, bottom: 6, right: PilotPageLayout.margin)
         content.setAccessibilityIdentifier("remote.card.content")
@@ -630,6 +636,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         }
         let settingsMatch = session.activeConnection?.settings.isClipboardRedirectionEnabled == (clipboard.state == .on)
             && session.activeConnection?.settings.useDisplayLink == (highPerformance.state == .on)
+            && session.activeConnection?.settings.isScalingEnabled == (dynamicMode.state == .on)
         reconnect.isHidden = !session.isLive || settingsMatch
         setSelected(selected)
     }
@@ -637,7 +644,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
     override func viewDidLayout() {
         super.viewDidLayout()
         // Give the credentials the available height in a compact grid cell.
-        signInSymbol?.isHidden = content.bounds.height < 310 * RRUI.zoom
+        signInSymbol?.isHidden = content.bounds.height < 340 * RRUI.zoom
     }
 
     private func showForm(error: String?) {
@@ -648,7 +655,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         // however wide the card is.
         let symbol = NSImageView(image: NSImage(systemSymbolName: "display", accessibilityDescription: nil) ?? NSImage())
         signInSymbol = symbol
-        symbol.isHidden = content.bounds.height < 310 * RRUI.zoom
+        symbol.isHidden = content.bounds.height < 340 * RRUI.zoom
         symbol.symbolConfiguration = .init(pointSize: 26 * RRUI.zoom, weight: .regular)
         symbol.contentTintColor = .secondaryLabelColor
         let heading = RRUI.label("Sign in to screen sharing", size: 15, weight: .semibold)
@@ -669,12 +676,12 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         ], spacing: LiquidGlassMetrics.Spacing.xxSmall)
         RRUI.fillWidth(usernameGroup)
         RRUI.fillWidth(passwordGroup)
-        let options = RRUI.stack([save.row, automatic.row, highPerformance.row], spacing: 6)
+        let options = RRUI.stack([save.row, automatic.row, highPerformance.row, dynamicMode.row], spacing: 4)
         RRUI.fillWidth(options)
-        let form = RRUI.stack([identity, usernameGroup, passwordGroup, options], spacing: 10)
-        form.setCustomSpacing(10, after: identity)
-        form.setCustomSpacing(8, after: passwordGroup)
-        form.setCustomSpacing(8, after: options)
+        let form = RRUI.stack([identity, usernameGroup, passwordGroup, options], spacing: 8)
+        form.setCustomSpacing(8, after: identity)
+        form.setCustomSpacing(6, after: passwordGroup)
+        form.setCustomSpacing(6, after: options)
         if let error {
             let message = RRUI.label(error, size: 12, color: .systemRed)
             message.maximumNumberOfLines = 3
@@ -710,16 +717,16 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
             form.leadingAnchor.constraint(greaterThanOrEqualTo: document.leadingAnchor, constant: 20),
             form.trailingAnchor.constraint(lessThanOrEqualTo: document.trailingAnchor, constant: -20),
             form.centerXAnchor.constraint(equalTo: document.centerXAnchor),
-            form.topAnchor.constraint(greaterThanOrEqualTo: document.topAnchor, constant: 8),
-            form.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor, constant: -8),
+            form.topAnchor.constraint(greaterThanOrEqualTo: document.topAnchor, constant: 6),
+            form.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor, constant: -6),
             form.centerYAnchor.constraint(equalTo: document.centerYAnchor),
         ])
         RRUI.pin(scroll, to: content)
         RRUI.zoomControls(in: form)
         // The window's computed key view loop would also stop on labels and
         // skip the options, so Tab follows an explicit order instead.
-        for toggle in [save, automatic, highPerformance] { toggle.alwaysTabStop = true }
-        document.tabOrder = [username, password, save, automatic, highPerformance, clipboard]
+        for toggle in [save, automatic, highPerformance, dynamicMode] { toggle.alwaysTabStop = true }
+        document.tabOrder = [username, password, save, automatic, highPerformance, dynamicMode, clipboard]
     }
 
     @objc private func connect() {
@@ -730,10 +737,13 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         VNCPreferences.setClipboardRedirectionEnabled(clipboard.state == .on, id: connection.id)
         VNCPreferences.setAutoConnectEnabled(automatic.state == .on, id: connection.id)
         VNCPreferences.setHighPerformanceEnabled(highPerformance.state == .on, id: connection.id)
+        VNCPreferences.setDynamicModeEnabled(dynamicMode.state == .on, id: connection.id)
         session.connect(host: connection.host, port: connection.port, username: connection.username,
                         password: password.stringValue, savePasswordOnSuccess: save.state == .on,
                         isClipboardRedirectionEnabled: clipboard.state == .on,
-                        isHighPerformanceEnabled: highPerformance.state == .on)
+                        isHighPerformanceEnabled: highPerformance.state == .on,
+                        isDynamicModeEnabled: dynamicMode.state == .on,
+                        nickname: connection.nickname)
         render()
     }
     @objc private func saveChanged() {
@@ -748,6 +758,10 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
     @objc private func highPerformanceChanged() {
         guard isLive else { return }
         VNCPreferences.setHighPerformanceEnabled(highPerformance.state == .on, id: connection.id)
+    }
+    @objc private func dynamicModeChanged() {
+        guard isLive else { return }
+        VNCPreferences.setDynamicModeEnabled(dynamicMode.state == .on, id: connection.id)
     }
     @objc private func clipboardChanged() {
         guard isLive else { return }

@@ -54,4 +54,21 @@ struct VNCPreferencesTests {
         VNCPreferences.remove(id: id, defaults: defaults)
         #expect(!VNCPreferences.isHighPerformanceEnabled(id: id, defaults: defaults))
     }
+
+    @Test("Dynamic mode defaults on and persists per connection")
+    func dynamicModePreference() throws {
+        let suiteName = "VNCPreferencesTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let id = UUID()
+
+        #expect(VNCPreferences.isDynamicModeEnabled(id: id, defaults: defaults))
+        VNCPreferences.setDynamicModeEnabled(false, id: id, defaults: defaults)
+        #expect(!VNCPreferences.isDynamicModeEnabled(id: id, defaults: defaults))
+        VNCPreferences.setDynamicModeEnabled(true, id: id, defaults: defaults)
+        #expect(VNCPreferences.isDynamicModeEnabled(id: id, defaults: defaults))
+        VNCPreferences.setDynamicModeEnabled(false, id: id, defaults: defaults)
+        VNCPreferences.remove(id: id, defaults: defaults)
+        #expect(VNCPreferences.isDynamicModeEnabled(id: id, defaults: defaults))
+    }
 }

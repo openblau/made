@@ -274,6 +274,7 @@
 		38B5DB98BC9BD3629C9AE051 /* DroneControlChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E43DCF92453B116719DC85D4 /* DroneControlChannel.swift */; };
 		38DCC055F9A4C36E89B20B0C /* GitStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FB9DCB7C4FF99FDDF01BB19 /* GitStatus.swift */; };
 		39151714C394CCD9C76CB590 /* FuzzyMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB13DCB657B0C6955CA55F8F /* FuzzyMatcher.swift */; };
+		393541EE298A4B4F93CD8BB4 /* DroneDisplayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38319C1D4D669C9A7DD1D94C /* DroneDisplayController.swift */; };
 		39431C98462079BECF724470 /* DroneJobStreamingHarvestV2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEB73F3D8FA6B00CE057FD69 /* DroneJobStreamingHarvestV2Tests.swift */; };
 		3994990CA085818C389E8716 /* ChromiumApplicationIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5EC5FBBF73CE05AC8E9EA26 /* ChromiumApplicationIntegrationTests.swift */; };
 		39A5080CDA91378A8AA5DFD6 /* DashboardActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 377A4EA6281662FCFDEFA37B /* DashboardActivityAttributes.swift */; };
@@ -498,6 +499,7 @@
 		7456921A9354FEB5D6CD7CF6 /* DroneRadar.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD176327B17A3E6D22F8A0CC /* DroneRadar.swift */; };
 		745840DC6BB22136E456B9A1 /* DroneJobToolEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7202D816A88347AA9789318E /* DroneJobToolEngine.swift */; };
 		746A7B093699DF8DA43C9E2B /* DroneJobSidecarIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9A97C93CD459EBBE80DCB9F /* DroneJobSidecarIndex.swift */; };
+		746D847967AF4E7F005EFCB8 /* RemoteDesktopDynamicResolutionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A4D8A037D8CDD5E416EEF9C /* RemoteDesktopDynamicResolutionTests.swift */; };
 		747D5FE6261865692A7C3FE0 /* DroneLANConnectionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B1815C0124613AB787137B0 /* DroneLANConnectionState.swift */; };
 		74ECF956E863457BDAEF3595 /* RemoteDesktopGroupsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 606938B713FB5569C5337313 /* RemoteDesktopGroupsTests.swift */; };
 		75341211412B23C472525A50 /* MarkdownImageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC7502053C980F1473B1F9C2 /* MarkdownImageTests.swift */; };
@@ -575,6 +577,7 @@
 		84E0996910E311453252B5BA /* DroneProgramResume.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5B20522DC0A5FF20958BB67 /* DroneProgramResume.swift */; };
 		854E59D441BA70DB5F4D5A10 /* RoyalVNCKit in Frameworks */ = {isa = PBXBuildFile; productRef = 8A4B097559F1F3BAEC1B3370 /* RoyalVNCKit */; };
 		855C506580A3FBC2345623E4 /* AgentChatActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE86BB188C622C3C61DECCDC /* AgentChatActivityView.swift */; };
+		85898CEC11EAB76F49907689 /* DroneDisplayMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = E88CFD0B1C04F96A16F793AF /* DroneDisplayMessages.swift */; };
 		8597884A07403C6F633C6647 /* UsageDashboardSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A767C11A9F11986E76B3DD17 /* UsageDashboardSnapshot.swift */; };
 		859C0F56B321F20364603E20 /* PeerConnectionSupervisorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 634975CE2A3309A3D8C2A931 /* PeerConnectionSupervisorTests.swift */; };
 		85A425C02FD3FADAE5A8F818 /* SnapshotFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5EA3C5D4AAEA10EA9734D7C /* SnapshotFixtures.swift */; };
@@ -752,6 +755,7 @@
 		ADCE00951B9DF9622FD228A2 /* PilotWindowTitleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85BBA60334851E9EBE3182F5 /* PilotWindowTitleTests.swift */; };
 		ADDED1E7B70E694A68393CE9 /* AgenticUseDerived.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75CC1243CF967CAFD6190C20 /* AgenticUseDerived.swift */; };
 		ADE5D09644A7E7DC8B396698 /* SignedReachabilityHint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 633F5653702938D4AA002F63 /* SignedReachabilityHint.swift */; };
+		AE0E61B82034969B8BD6537F /* DroneDisplayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38319C1D4D669C9A7DD1D94C /* DroneDisplayController.swift */; };
 		AE2ABCCC359DE8532C6B4594 /* DroneHarnessCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DFB78B45DBF547AF9EE0F99 /* DroneHarnessCatalog.swift */; };
 		AE61C4CE2459C232DB468E5B /* WirelessDeviceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = F975074B415A8D1ECC7B49DF /* WirelessDeviceSession.swift */; };
 		AE840B1FA175DA4DD8003461 /* ChromiumProcessObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 054B3286C64414670AD92A9A /* ChromiumProcessObserver.swift */; };
@@ -833,6 +837,8 @@
 		BF998D5F76EF4B34971C86F3 /* NativeAgentChatPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 510D6A0C751370F8EA41F39C /* NativeAgentChatPresentationTests.swift */; };
 		BFAF4B34A3ADCAB17AAD903A /* PrivacyManifestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BD82BE89471EC957C86AB57 /* PrivacyManifestTests.swift */; };
 		BFBDB762DD2522BB7924A6EA /* PinnedPeerPublicKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D0F9999AA60C1A45FFF0945 /* PinnedPeerPublicKey.swift */; };
+		BFEA230CFAFEE7B7A204A51F /* DroneDisplayMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = E88CFD0B1C04F96A16F793AF /* DroneDisplayMessages.swift */; };
+		BFECF886023B7F189C9D0FAC /* DroneDisplayMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = E88CFD0B1C04F96A16F793AF /* DroneDisplayMessages.swift */; };
 		C01ED0F9B3F8E7D2713578E5 /* DroneLinuxControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53577CFB6B100C95718BC9F3 /* DroneLinuxControl.swift */; };
 		C0212D90B63BEB34C1380726 /* LiquidGlassMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3520B07EB9EA7A2EDCEFD1DE /* LiquidGlassMetrics.swift */; };
 		C0608DFCA4EC369B8CD6D5E8 /* ReliableMessenger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 026F88DA72C107C5BA21FA51 /* ReliableMessenger.swift */; };
@@ -849,6 +855,7 @@
 		C4E33A0CF342BB5491808C1C /* SecurePairingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC83FF167DBBFACAD5142B92 /* SecurePairingStore.swift */; };
 		C4F4563861C19FEE55EC222C /* DroneMachineState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B04F2F35FAC6093B59F86A18 /* DroneMachineState.swift */; };
 		C52B37AE1168E1BA35A86EB0 /* CryptoCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F927D073C933040C7FC25A5B /* CryptoCore.swift */; };
+		C59094F106BBC5DB7BBE5AE1 /* DroneDisplayMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = E88CFD0B1C04F96A16F793AF /* DroneDisplayMessages.swift */; };
 		C5E4CF8FD138BE7963A8E2D0 /* ActionsDashboardSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DBBC3A65D13058197DC255E /* ActionsDashboardSnapshot.swift */; };
 		C5F971A995B51C6C2F4F1A38 /* LocalServerScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C8F0E890B9D47195C90B9CA /* LocalServerScanner.swift */; };
 		C6027B86628F95EC9D0FBF9F /* drone in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 2077F1A6A207F654BF5E33D6 /* drone */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -923,6 +930,7 @@
 		D4BCDEE977204E97CDE59A27 /* FileFinder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41ED62C27A49FC9A43211C06 /* FileFinder.swift */; };
 		D4CE3A404DCAA382B27FC32C /* AndroidStreamPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84BF3FE9198D1D4DD048DE14 /* AndroidStreamPolicy.swift */; };
 		D4DC7C79C88673AF8CE96CB0 /* GeminiUsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95FC7E7DF17677770B2854FE /* GeminiUsageTests.swift */; };
+		D4FFCBE59250AB48CEE419CC /* DroneWorkerDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FB5C1E47E9F8E0BCE069C62 /* DroneWorkerDisplay.swift */; };
 		D57D58A491A275D365270B9F /* WorkspaceRootTrackingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C98CA31709CDAB1928FBD83F /* WorkspaceRootTrackingTests.swift */; };
 		D5AFF82CF7F4BF59940C6A9A /* ScreenMirrorBitrateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF418EA6C835E25C52FD6BB6 /* ScreenMirrorBitrateTests.swift */; };
 		D5B90FB0D541A102C859F050 /* UsageInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73AF9BD439FA62891892E9DD /* UsageInspectorView.swift */; };
@@ -1008,6 +1016,7 @@
 		EB418EA6BCDE956F2E823566 /* WorkspaceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7544DB2CD816807473787E40 /* WorkspaceStore.swift */; };
 		EB810528EDC961DFE6BF5C3D /* DroneLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E009A23F7F0FBA507E80E74 /* DroneLifecycleTests.swift */; };
 		EBB0296215373E7E5FFCF07A /* FrameLinkSecurityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09BF91B947FCFCACB4B160D1 /* FrameLinkSecurityTests.swift */; };
+		EBD9A6F3EE148BF40F992B14 /* RemoteDesktopDynamicResolution.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CFCAE82F258C792433DEEF /* RemoteDesktopDynamicResolution.swift */; };
 		EBEF419831478D483685AE7F /* DashboardFamily.swift in Sources */ = {isa = PBXBuildFile; fileRef = 206FBB9131DEEA1ABDC15629 /* DashboardFamily.swift */; };
 		EC178CBBC9B9CF33A04016DB /* WebKitBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C90E8C08C00C3480164671FE /* WebKitBrowserView.swift */; };
 		ECB814BC21539F9FBC5FED64 /* AppInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 102C4B09F4957FC5DABB8EE9 /* AppInfo.swift */; };
@@ -1065,6 +1074,7 @@
 		F88CBD0D12AD0B2B4E51A1F2 /* DroneResumeRecordStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2BDBF14D3BC5D87B8AC17DA /* DroneResumeRecordStore.swift */; };
 		F8F4DA9F53EB3CCCC9BA3F48 /* ConnectionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 395E05EAD577069EA0423647 /* ConnectionState.swift */; };
 		F924FC0C5EFD57AE03AE9E70 /* DroneAgentHarnessHarvestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B61F395BD68A1B37CD254B51 /* DroneAgentHarnessHarvestTests.swift */; };
+		FA444E89398F98AB24B19AAE /* DroneDisplayControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 847DFB9948F26396C880FFED /* DroneDisplayControllerTests.swift */; };
 		FA68CEABB248F9D3290979E8 /* PeerSyncAuthentication.swift in Sources */ = {isa = PBXBuildFile; fileRef = A05EF8C2CD7538ADD56AE2E0 /* PeerSyncAuthentication.swift */; };
 		FAB5C1140E3E572463F3B254 /* NotesSecurityBoundaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E9CE6A40937B1C93B916C57 /* NotesSecurityBoundaryTests.swift */; };
 		FABA65ABAB08ED2416762047 /* AgentToolVerbTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E778BF227DBBD5104DCE542 /* AgentToolVerbTests.swift */; };
@@ -1348,6 +1358,7 @@
 		0E7FF54FEA198B2F8179DCA1 /* NativeCapturePresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeCapturePresentationTests.swift; sourceTree = "<group>"; };
 		0E85FF03AAA271628F3083DA /* DroneFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneFixtures.swift; sourceTree = "<group>"; };
 		0EA8E47EFDBB2F97086B2ADF /* ColorChipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColorChipTests.swift; sourceTree = "<group>"; };
+		0FB5C1E47E9F8E0BCE069C62 /* DroneWorkerDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneWorkerDisplay.swift; sourceTree = "<group>"; };
 		0FBEEDCDAA9D10BD1E7D500B /* MockupStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockupStageView.swift; sourceTree = "<group>"; };
 		1007C8A21351A3F5F48795CB /* MirrorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MirrorModel.swift; sourceTree = "<group>"; };
 		102C4B09F4957FC5DABB8EE9 /* AppInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppInfo.swift; sourceTree = "<group>"; };
@@ -1457,6 +1468,7 @@
 		32BF62FC330B4A7D1DE558FA /* CopilotStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopilotStoreTests.swift; sourceTree = "<group>"; };
 		33070A255095EAE6D066B13C /* WalkieWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = WalkieWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		33C2ADE603C1BA9F314FA833 /* DroneStore+Tailscale.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DroneStore+Tailscale.swift"; sourceTree = "<group>"; };
+		33CFCAE82F258C792433DEEF /* RemoteDesktopDynamicResolution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopDynamicResolution.swift; sourceTree = "<group>"; };
 		33E43E10FA49C16CDF3BF242 /* AgentChatSessionConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentChatSessionConfig.swift; sourceTree = "<group>"; };
 		3520B07EB9EA7A2EDCEFD1DE /* LiquidGlassMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassMetrics.swift; sourceTree = "<group>"; };
 		356DB5D9AD88C5E85038A93F /* AgentModelPickerRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentModelPickerRows.swift; sourceTree = "<group>"; };
@@ -1468,6 +1480,7 @@
 		373F0977CD8FCD25D789BBFF /* DroneLinuxJobs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneLinuxJobs.swift; sourceTree = "<group>"; };
 		377A4EA6281662FCFDEFA37B /* DashboardActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardActivityAttributes.swift; sourceTree = "<group>"; };
 		37E0E9DBE024698C64909FA0 /* RouteSignals.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = RouteSignals.h; sourceTree = "<group>"; };
+		38319C1D4D669C9A7DD1D94C /* DroneDisplayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneDisplayController.swift; sourceTree = "<group>"; };
 		3847C55E22E81884FFDDB89E /* DroneFileTransferTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneFileTransferTests.swift; sourceTree = "<group>"; };
 		385F4056FA9E8B1C1CA930AD /* NoteCaretAnchor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteCaretAnchor.swift; sourceTree = "<group>"; };
 		388D18FFFF89A243816C1B1D /* SetupPermissions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupPermissions.swift; sourceTree = "<group>"; };
@@ -1634,6 +1647,7 @@
 		6973905E631217F034907202 /* MockupModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockupModel.swift; sourceTree = "<group>"; };
 		699894047634BE2B6EDA6DC9 /* TranscriptionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionService.swift; sourceTree = "<group>"; };
 		6A11A6F22B36E6E4848ADCCF /* PanelSurfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSurfaces.swift; sourceTree = "<group>"; };
+		6A4D8A037D8CDD5E416EEF9C /* RemoteDesktopDynamicResolutionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopDynamicResolutionTests.swift; sourceTree = "<group>"; };
 		6A644070194904025F9F3EDF /* RemoteDesktopGroups.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopGroups.swift; sourceTree = "<group>"; };
 		6AA6F8A59D1E008E84E9FD02 /* AppleDeviceSupervisorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleDeviceSupervisorTests.swift; sourceTree = "<group>"; };
 		6C039975D9ED5376DAAB77E0 /* PilotRefreshButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PilotRefreshButton.swift; sourceTree = "<group>"; };
@@ -1707,6 +1721,7 @@
 		831DE339E3581950803531E2 /* DronePlatformPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DronePlatformPaths.swift; sourceTree = "<group>"; };
 		8374E4371A25C059C91CC94A /* DroneRegistryPersistence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneRegistryPersistence.swift; sourceTree = "<group>"; };
 		843FA7BEFA9D73897B31FD21 /* DroneAgentHarnessRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneAgentHarnessRegistry.swift; sourceTree = "<group>"; };
+		847DFB9948F26396C880FFED /* DroneDisplayControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneDisplayControllerTests.swift; sourceTree = "<group>"; };
 		848BD10A11FFF6F9EB5E866E /* DroneProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneProtocol.swift; sourceTree = "<group>"; };
 		849E9F7E927A9213DEC4CFDC /* DroneLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneLog.swift; sourceTree = "<group>"; };
 		84BF3FE9198D1D4DD048DE14 /* AndroidStreamPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidStreamPolicy.swift; sourceTree = "<group>"; };
@@ -2026,6 +2041,7 @@
 		E5BBA062378C788817C4A353 /* DirectoryFinderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectoryFinderTests.swift; sourceTree = "<group>"; };
 		E758329AF563C38A9C46AE15 /* CopilotActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopilotActivityController.swift; sourceTree = "<group>"; };
 		E7FF06552F3744B76571236C /* SimulatorPaneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorPaneView.swift; sourceTree = "<group>"; };
+		E88CFD0B1C04F96A16F793AF /* DroneDisplayMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneDisplayMessages.swift; sourceTree = "<group>"; };
 		E8E73674C4269EAED2D4745B /* SetupProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupProgress.swift; sourceTree = "<group>"; };
 		E9ACA8A4BE76545CC5012F33 /* DockerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockerView.swift; sourceTree = "<group>"; };
 		E9F52FBFD2A7E117D5EA6A60 /* DroneFleetScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneFleetScheduler.swift; sourceTree = "<group>"; };
@@ -2050,6 +2066,7 @@
 		EE5E1E2F493EED8E36DB6B22 /* DroneForwardSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneForwardSocket.swift; sourceTree = "<group>"; };
 		EE76BD6645B07B60502D3173 /* H264AnnexBAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264AnnexBAssembler.swift; sourceTree = "<group>"; };
 		EEF3ECC5CE867290ED751FE1 /* TranscriptionModelSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionModelSupport.swift; sourceTree = "<group>"; };
+		EF2927BB5C978575A078FD19 /* RoyalVNCKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = RoyalVNCKit; path = Packages/RoyalVNCKit; sourceTree = SOURCE_ROOT; };
 		EF2F3DC3E69880A526ABF3EC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		EF558724794B5F52EA595CE6 /* CopilotGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopilotGeometryTests.swift; sourceTree = "<group>"; };
 		EF851E21109E843C956DC65E /* DroneTerminalPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneTerminalPresentation.swift; sourceTree = "<group>"; };
@@ -2322,6 +2339,7 @@
 				1BD82BE89471EC957C86AB57 /* PrivacyManifestTests.swift */,
 				B6238E7669905C82F3C49E3A /* ProcessRunnerTests.swift */,
 				AD3BFD0B8D39B025F34E323F /* ReferenceH264AnnexBAssembler.swift */,
+				6A4D8A037D8CDD5E416EEF9C /* RemoteDesktopDynamicResolutionTests.swift */,
 				606938B713FB5569C5337313 /* RemoteDesktopGroupsTests.swift */,
 				E1BDD5448EBAAF4BFA31959E /* RemoteDesktopKeyboardInputTests.swift */,
 				B8ECB489A2897EA740A61DB4 /* RemoteDesktopSessionTests.swift */,
@@ -2411,6 +2429,7 @@
 				2ADC9031F13FCB5A0EE6B8BB /* DroneResumeBootstrap.swift */,
 				C2BDBF14D3BC5D87B8AC17DA /* DroneResumeRecordStore.swift */,
 				BCCED38DDE874A513BC5C073 /* DroneWorkerAgentRecovery.swift */,
+				0FB5C1E47E9F8E0BCE069C62 /* DroneWorkerDisplay.swift */,
 				5181B4CF42B6C8ED2FEACD80 /* DroneWorkerEventQueue.swift */,
 				FD8E92BE4203296A493C77C6 /* DroneWorkerPairings.swift */,
 				67E87F0C01EBC85D702078A6 /* DroneWorkerPorts.swift */,
@@ -2473,6 +2492,7 @@
 			children = (
 				843FA7BEFA9D73897B31FD21 /* DroneAgentHarnessRegistry.swift */,
 				B18AEF95EB12F279C66B9EEE /* DroneAgentRawPTYHost.swift */,
+				38319C1D4D669C9A7DD1D94C /* DroneDisplayController.swift */,
 				4F2A940E37C5872FA4432C41 /* DroneFileTransferEngine.swift */,
 				EE5E1E2F493EED8E36DB6B22 /* DroneForwardSocket.swift */,
 				257A3B1B07FE0A3279D0F2BF /* DroneHarvestManager.swift */,
@@ -2855,6 +2875,7 @@
 				25F7342047ADD2BC10513404 /* PullRequestListView.swift */,
 				1A7C1D5A7C67AF7445067B30 /* RelativeTime.swift */,
 				3E409FEF0C1085401347F420 /* RemoteDesktopConnection.swift */,
+				33CFCAE82F258C792433DEEF /* RemoteDesktopDynamicResolution.swift */,
 				6A644070194904025F9F3EDF /* RemoteDesktopGroups.swift */,
 				20BD0ECBEF38020DEA31A295 /* RemoteDesktopKeyboardInput.swift */,
 				7DE8ADBBF3B8943C0BA06601 /* RemoteDesktopSession.swift */,
@@ -3073,6 +3094,7 @@
 				C8935D29D1B996E309637F8F /* CompanionInteractivePrompt.swift */,
 				DE44CC17AAAB6DE8BA0E9032 /* CopilotSync.swift */,
 				CDA742BD938110741CA2E30A /* DroneBundleLZFSE.swift */,
+				E88CFD0B1C04F96A16F793AF /* DroneDisplayMessages.swift */,
 				E9F52FBFD2A7E117D5EA6A60 /* DroneFleetScheduler.swift */,
 				9ACD310C751D7A1B0F109C2C /* DroneGitBundleSync.swift */,
 				1B1815C0124613AB787137B0 /* DroneLANConnectionState.swift */,
@@ -3135,6 +3157,7 @@
 				B173A3DD69B80E10120D3C7A /* DroneBundleSyncTests.swift */,
 				B7764E764FD640D86611D110 /* DroneControlV2Tests.swift */,
 				5BE3E1928B34660059E99803 /* DroneDevicePolicyTests.swift */,
+				847DFB9948F26396C880FFED /* DroneDisplayControllerTests.swift */,
 				3847C55E22E81884FFDDB89E /* DroneFileTransferTests.swift */,
 				2488D4DCB9B75A7BF0B675CC /* DroneFleetWiringTests.swift */,
 				CEB73F3D8FA6B00CE057FD69 /* DroneJobStreamingHarvestV2Tests.swift */,
@@ -3265,6 +3288,7 @@
 			children = (
 				99EEFF7EBB38C19DB5983243 /* CodeEditSourceEditor */,
 				912E1065D43E80CC974B871A /* GhosttyKit */,
+				EF2927BB5C978575A078FD19 /* RoyalVNCKit */,
 			);
 			path = Packages;
 			sourceTree = "<group>";
@@ -3981,10 +4005,10 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				97DF198FA0E5DBA016EE4ABF /* XCRemoteSwiftPackageReference "CodeEditLanguages" */,
-				01A3DCEDCADE0DD6FBC15771 /* XCRemoteSwiftPackageReference "royalvnc" */,
 				1FB937301919DF3DC82C3AE4 /* XCRemoteSwiftPackageReference "Sparkle" */,
 				EFFEB500C3AEE7C2FE439A0E /* XCLocalSwiftPackageReference "Packages/CodeEditSourceEditor" */,
 				F19BF04DF5155306551F39EA /* XCLocalSwiftPackageReference "Packages/GhosttyKit" */,
+				8E141F24FCD76747E55E98A1 /* XCLocalSwiftPackageReference "Packages/RoyalVNCKit" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = B3B73D0C1573C12CD678BF08 /* Products */;
@@ -4408,6 +4432,7 @@
 				B659DAF1E3D7DF541C73C512 /* DroneControlV2.swift in Sources */,
 				BA5B8E62B6498C7BFC115A14 /* DroneCoreAPI.swift in Sources */,
 				16F1CF2A8BB65B067E80B1AB /* DroneDiscovery.swift in Sources */,
+				C59094F106BBC5DB7BBE5AE1 /* DroneDisplayMessages.swift in Sources */,
 				ADB2515B345BB5A141001E9F /* DroneEnvironmentPolicy.swift in Sources */,
 				8747759DBD5D0F51A4AC5F75 /* DroneFleetScheduler.swift in Sources */,
 				213BA1E6C9F32B96BDCF813B /* DroneFleetStatusPopover.swift in Sources */,
@@ -4573,6 +4598,7 @@
 				D83512367F8AFE82612824C5 /* RelativeTime.swift in Sources */,
 				CEBF3C40420A95330345F2F0 /* ReliableMessenger.swift in Sources */,
 				24629E03835FE283F6058FB5 /* RemoteDesktopConnection.swift in Sources */,
+				EBD9A6F3EE148BF40F992B14 /* RemoteDesktopDynamicResolution.swift in Sources */,
 				BC4C9B2848B746FB5498412B /* RemoteDesktopGroups.swift in Sources */,
 				8301256CA24C603A73F3F4A1 /* RemoteDesktopKeyboardInput.swift in Sources */,
 				B405BA99D59457D691096C6F /* RemoteDesktopSession.swift in Sources */,
@@ -4754,6 +4780,7 @@
 				A972495D7BC0C40F8844DA70 /* DroneControlChannel.swift in Sources */,
 				2832064C6826309BE966BDF9 /* DroneControlV2.swift in Sources */,
 				77E3B61429AA4479E521EA79 /* DroneCoreAPI.swift in Sources */,
+				85898CEC11EAB76F49907689 /* DroneDisplayMessages.swift in Sources */,
 				DA37AB20F3F9DD4DFA87FA0D /* DroneEnvironmentPolicy.swift in Sources */,
 				0296C800BEC4DD29BC5DA3D5 /* DroneFleetScheduler.swift in Sources */,
 				97D5AEF816DD98B839FAF652 /* DroneHarnessCatalog.swift in Sources */,
@@ -4874,6 +4901,9 @@
 				B039308AD2D0ABE26C13AAC7 /* DroneControlV2Tests.swift in Sources */,
 				C91556119DBC404DD402D305 /* DroneCoreAPI.swift in Sources */,
 				BCDAE7F4390C45974D738089 /* DroneDevicePolicyTests.swift in Sources */,
+				AE0E61B82034969B8BD6537F /* DroneDisplayController.swift in Sources */,
+				FA444E89398F98AB24B19AAE /* DroneDisplayControllerTests.swift in Sources */,
+				BFECF886023B7F189C9D0FAC /* DroneDisplayMessages.swift in Sources */,
 				5F0887AC6664A85950456DDC /* DroneEnvironmentPolicy.swift in Sources */,
 				1468BEE6C94AB5E2D8179BB8 /* DroneEventBus.swift in Sources */,
 				A16A88707AC6852392FC92EB /* DroneFileTransferEngine.swift in Sources */,
@@ -5150,6 +5180,7 @@
 				BFAF4B34A3ADCAB17AAD903A /* PrivacyManifestTests.swift in Sources */,
 				9C264C6E65CF2A6741E00E2E /* ProcessRunnerTests.swift in Sources */,
 				409A73FD10B13F651129790A /* ReferenceH264AnnexBAssembler.swift in Sources */,
+				746D847967AF4E7F005EFCB8 /* RemoteDesktopDynamicResolutionTests.swift in Sources */,
 				74ECF956E863457BDAEF3595 /* RemoteDesktopGroupsTests.swift in Sources */,
 				547D4731A01AACA51F35A1CF /* RemoteDesktopKeyboardInputTests.swift in Sources */,
 				8BB192F74FF6F49A9F342D69 /* RemoteDesktopSessionTests.swift in Sources */,
@@ -5353,6 +5384,8 @@
 				9D5901C9E1BD53A1628E76C6 /* DroneControlV2.swift in Sources */,
 				2ADC5EF2C4E14A946A487BAF /* DroneCoreAPI.swift in Sources */,
 				72A230B7225B91716C2C6ED0 /* DroneDaemon.swift in Sources */,
+				393541EE298A4B4F93CD8BB4 /* DroneDisplayController.swift in Sources */,
+				BFEA230CFAFEE7B7A204A51F /* DroneDisplayMessages.swift in Sources */,
 				3E4F529898CC33214AD3028A /* DroneEnvironmentPolicy.swift in Sources */,
 				20BDD5BBB04EA9212EAF2DCD /* DroneEventBus.swift in Sources */,
 				658A206FD857F56DDA187848 /* DroneFileTransferEngine.swift in Sources */,
@@ -5412,6 +5445,7 @@
 				0B7AC7E343F0008E5A016A88 /* DroneWarmExecEngine.swift in Sources */,
 				5ACA2B7110E77C835BF7EA0D /* DroneWarmExecProcess.swift in Sources */,
 				EA60F6081F8115886B6323E0 /* DroneWorkerAgentRecovery.swift in Sources */,
+				D4FFCBE59250AB48CEE419CC /* DroneWorkerDisplay.swift in Sources */,
 				E03628F84CF1232BC51AF2FC /* DroneWorkerEventQueue.swift in Sources */,
 				7FC4DEDA2C52A62FCE809209 /* DroneWorkerPairings.swift in Sources */,
 				AD921149D7CD6671BE37855A /* DroneWorkerPorts.swift in Sources */,
@@ -7358,6 +7392,10 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
+		8E141F24FCD76747E55E98A1 /* XCLocalSwiftPackageReference "Packages/RoyalVNCKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/RoyalVNCKit;
+		};
 		EFFEB500C3AEE7C2FE439A0E /* XCLocalSwiftPackageReference "Packages/CodeEditSourceEditor" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/CodeEditSourceEditor;
@@ -7369,14 +7407,6 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-		01A3DCEDCADE0DD6FBC15771 /* XCRemoteSwiftPackageReference "royalvnc" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/royalapplications/royalvnc.git";
-			requirement = {
-				kind = revision;
-				revision = 92d4427c73817d8f849bb289ff190aa4b40c44ea;
-			};
-		};
 		1FB937301919DF3DC82C3AE4 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sparkle-project/Sparkle.git";
@@ -7398,7 +7428,6 @@
 /* Begin XCSwiftPackageProductDependency section */
 		8A4B097559F1F3BAEC1B3370 /* RoyalVNCKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 01A3DCEDCADE0DD6FBC15771 /* XCRemoteSwiftPackageReference "royalvnc" */;
 			productName = RoyalVNCKit;
 		};
 		95745E830EB40847F21156F5 /* CodeEditSourceEditor */ = {
@@ -7407,7 +7436,6 @@
 		};
 		9DD27D6D14B17F860EBB8A6E /* RoyalVNCKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 01A3DCEDCADE0DD6FBC15771 /* XCRemoteSwiftPackageReference "royalvnc" */;
 			productName = RoyalVNCKit;
 		};
 		ABCE779B35860E96EB91C769 /* Sparkle */ = {
