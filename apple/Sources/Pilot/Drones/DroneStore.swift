@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import Darwin
 import Foundation
 import Observation
@@ -68,9 +71,19 @@ final class DroneStore {
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
+    private struct TerminalClientResumeContext {
+        let identityFingerprint: String
+        let authenticatedDroneID: UUID
+        let capabilities: Set<String>
+        let supportsSessionResume: Bool
+        var disconnectedAt: Date?
+    }
+
     @ObservationIgnored private(set) var supervisors: [UUID: DroneWorkerSupervisor] = [:]
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
+    @ObservationIgnored private var terminalClientResumeContexts: [UUID: TerminalClientResumeContext] = [:]
+    @ObservationIgnored private var resumeExpiryTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
     @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
     @ObservationIgnored private var connectedGenerations: [UUID: UInt64] = [:]
@@ -82,10 +95,13 @@ final class DroneStore {
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var forgottenDiscoveryIDs: Set<String> = []
     @ObservationIgnored private let networkMonitor = DroneNetworkMonitor()
+    @ObservationIgnored private var wakeObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var lastSystemSleepAt: Date?
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
 
     private static let connectedActivityPersistInterval: TimeInterval = 60
+    private static let sessionResumeTicketLifetime: TimeInterval = 60
     private static let maxAvailableHarvests = 128
 
     var authenticatedControllerID: UUID { controllerID }
@@ -200,6 +216,7 @@ final class DroneStore {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        installWakeObservers()
         supervisors.values.forEach { $0.start() }
         startStatusMonitor()
         if discovery.isNetworkEnabled {
@@ -215,12 +232,49 @@ final class DroneStore {
 
     func stop() {
         isRunning = false
+        removeWakeObservers()
+        lastSystemSleepAt = nil
         cpuSamples.stop()
         networkMonitor.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
         discovery.stop()
+        for task in resumeExpiryTasks.values { task.cancel() }
+        resumeExpiryTasks.removeAll()
+        terminalClientResumeContexts.removeAll()
         supervisors.values.forEach { $0.stop() }
+    }
+
+    func handleSystemDidWake(sleepDuration: TimeInterval? = nil) {
+        _ = sleepDuration
+        guard isRunning else { return }
+        for (id, supervisor) in supervisors where !forgettingIDs.contains(id) { supervisor.networkDidRecover(afterWake: true) }
+    }
+
+    private func installWakeObservers() {
+        #if os(macOS)
+        guard wakeObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        wakeObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.lastSystemSleepAt = self?.date() }
+        })
+        wakeObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let duration = self.lastSystemSleepAt.map { self.date().timeIntervalSince($0) }
+                self.lastSystemSleepAt = nil
+                self.handleSystemDidWake(sleepDuration: duration)
+            }
+        })
+        #endif
+    }
+
+    private func removeWakeObservers() {
+        #if os(macOS)
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in wakeObservers { center.removeObserver(observer) }
+        wakeObservers.removeAll()
+        #endif
     }
 
     func startDiscovery() { discovery.start() }
@@ -286,6 +340,7 @@ final class DroneStore {
             }
         }
         clearPairingRequests(for: id)
+        retireTerminalClient(for: id, postNotification: true)
         markBenchmarkInvalidatedOnReconnect(for: id)
         fleetScheduler.removeNode(droneId: id)
         machineStatuses.removeValue(forKey: id)
@@ -301,6 +356,7 @@ final class DroneStore {
         let removedDiscoveryID = removedRecord?.discoveryID
         forgettingIDs.insert(id)
         var pinRevoked = false
+        retireTerminalClient(for: id, postNotification: true)
         supervisors[id]?.stop()
         states[id] = .forgetting
         do {
@@ -525,44 +581,111 @@ final class DroneStore {
         switch supervisor.state {
         case .connected(let peer):
             let generationChanged = connectedGenerations[id] != supervisor.currentGeneration
-            if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
-                let previous = terminalClients.removeValue(forKey: id)
-                Task { await previous?.closeRequests() }
+            let connectionReplaced = previousState?.isConnected != true || generationChanged || terminalClientResumeContexts[id]?.disconnectedAt != nil
+            if terminalClients[id] == nil || connectionReplaced, let connection = supervisor.connection {
+                resumeExpiryTasks.removeValue(forKey: id)?.cancel()
                 let browserGeneration = supervisor.currentGeneration
-                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection) { [weak self, weak supervisor] session, url in
+                let onClientURL: @MainActor @Sendable (UUID, URL) async -> Void = { [weak self, weak supervisor] session, url in
                     guard let self, let supervisor, supervisors[id] === supervisor, supervisor.currentGeneration == browserGeneration, supervisor.state.isConnected else { return }
                     await portForwards.openRequestedURL(url, host: id, session: session)
                 }
-                terminalClients[id] = client
-                eventTasks.removeValue(forKey: id)?.cancel()
-                if client.capabilities.contains(DroneProtocol.eventsCapability) {
-                    eventTasks[id] = Task { [weak self] in
-                        await client.observeMachineStatus(ports: { [weak self] session, listeners in
-                            LocalServerCatalog.shared.updatePorts(host: id, session: session, listeners: listeners)
-                            self?.portForwards.updateDiscoveredPorts(host: id, session: session, listeners: listeners)
-                        }) { [weak self] status in
-                            guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
-                            handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
-                        }
-                    }
+                if let existing = terminalClients[id], canPreserveTerminalClient(for: id, peer: peer) {
+                    terminalClientResumeContexts[id]?.disconnectedAt = nil
+                    let swapGeneration = existing.swapConnection(connection, onClientURL: onClientURL)
+                    restartEventObservation(for: id, client: existing, reconcileGeneration: swapGeneration)
+                } else {
+                    let previous = terminalClients.removeValue(forKey: id)
+                    Task { await previous?.closeRequests() }
+                    let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection, onClientURL: onClientURL)
+                    terminalClients[id] = client
+                    terminalClientResumeContexts[id] = TerminalClientResumeContext(
+                        identityFingerprint: peer.identityFingerprint, authenticatedDroneID: client.authenticatedDroneID,
+                        capabilities: client.capabilities, supportsSessionResume: peer.hello.capabilities.contains(DroneProtocol.sessionResumeCapability),
+                        disconnectedAt: nil
+                    )
+                    restartEventObservation(for: id, client: client, reconcileGeneration: nil)
                 }
             }
-            handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
-        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting, .paused:
-            let client = terminalClients.removeValue(forKey: id)
-            Task { await client?.closeRequests() }
-            if case .unauthorized = supervisor.state {
-                portForwards.handleRevoked(host: id)
-                LocalServerCatalog.shared.clearPorts(host: id)
-            }
-            if previousState?.isConnected == true {
-                handleDroneDisconnected(id: id)
-            }
+            handleDroneConnected(id: id, peer: peer, supervisor: supervisor, wasDisconnected: previousState?.isConnected != true)
+        case .offline(let issue, let retryAttempt) where !issue.isTerminal && retryAttempt != nil:
+            parkOrRetireTerminalClient(for: id)
+            if previousState?.isConnected == true { handleDroneDisconnected(id: id) }
+        case .connecting, .busy:
+            parkOrRetireTerminalClient(for: id)
+            if previousState?.isConnected == true { handleDroneDisconnected(id: id) }
+        case .offline, .unauthorized, .incompatible, .pairing, .forgetting, .paused:
+            retireTerminalClient(for: id, postNotification: false)
+            if case .unauthorized = supervisor.state { portForwards.handleRevoked(host: id); LocalServerCatalog.shared.clearPorts(host: id) }
+            if previousState?.isConnected == true { handleDroneDisconnected(id: id) }
         }
         if previousClient.map(ObjectIdentifier.init) != terminalClients[id].map(ObjectIdentifier.init) {
             NotificationCenter.default.post(name: .droneTerminalClientDidChange, object: id)
         }
         persistConnectionMetadata(for: id, state: supervisor.state)
+    }
+
+    private func canPreserveTerminalClient(for id: UUID, peer: DroneAuthenticatedPeer) -> Bool {
+        guard let context = terminalClientResumeContexts[id], context.supportsSessionResume,
+              peer.hello.capabilities.contains(DroneProtocol.sessionResumeCapability),
+              context.identityFingerprint == peer.identityFingerprint,
+              context.authenticatedDroneID == (peer.hello.workerProfile?.identityID ?? id),
+              context.capabilities == Set(peer.hello.capabilities) else { return false }
+        if let disconnectedAt = context.disconnectedAt {
+            let elapsed = date().timeIntervalSince(disconnectedAt)
+            return elapsed >= 0 && elapsed < Self.sessionResumeTicketLifetime
+        }
+        return true
+    }
+
+    private func parkOrRetireTerminalClient(for id: UUID) {
+        guard let existing = terminalClients[id], var context = terminalClientResumeContexts[id], context.supportsSessionResume else {
+            retireTerminalClient(for: id, postNotification: false); return
+        }
+        if let disconnectedAt = context.disconnectedAt {
+            let elapsed = date().timeIntervalSince(disconnectedAt)
+            if elapsed < 0 || elapsed >= Self.sessionResumeTicketLifetime { retireTerminalClient(for: id, postNotification: false) }
+            return
+        }
+        context.disconnectedAt = date(); terminalClientResumeContexts[id] = context
+        let suspendedGeneration = existing.suspendTransport()
+        eventTasks.removeValue(forKey: id)?.cancel()
+        Task { await existing.reconcileTransportSwap(generation: suspendedGeneration) }
+        scheduleResumeExpiry(for: id, client: existing)
+    }
+
+    private func scheduleResumeExpiry(for id: UUID, client: DroneRemoteTerminalClient) {
+        resumeExpiryTasks.removeValue(forKey: id)?.cancel()
+        resumeExpiryTasks[id] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(Self.sessionResumeTicketLifetime)) } catch { return }
+            guard let self, !Task.isCancelled, self.terminalClients[id] === client, self.states[id]?.isConnected != true else { return }
+            self.retireTerminalClient(for: id, postNotification: true)
+        }
+    }
+
+    private func retireTerminalClient(for id: UUID, postNotification: Bool) {
+        resumeExpiryTasks.removeValue(forKey: id)?.cancel()
+        terminalClientResumeContexts.removeValue(forKey: id)
+        eventTasks.removeValue(forKey: id)?.cancel()
+        guard let client = terminalClients.removeValue(forKey: id) else { return }
+        Task { await client.closeRequests() }
+        if postNotification { NotificationCenter.default.post(name: .droneTerminalClientDidChange, object: id) }
+    }
+
+    private func restartEventObservation(for id: UUID, client: DroneRemoteTerminalClient, reconcileGeneration: UInt64?) {
+        eventTasks.removeValue(forKey: id)?.cancel()
+        let wantsEvents = client.capabilities.contains(DroneProtocol.eventsCapability)
+        guard wantsEvents || reconcileGeneration != nil else { return }
+        eventTasks[id] = Task { [weak self] in
+            if let reconcileGeneration { await client.reconcileTransportSwap(generation: reconcileGeneration) }
+            guard wantsEvents, !Task.isCancelled else { return }
+            await client.observeMachineStatus(ports: { [weak self] session, listeners in
+                LocalServerCatalog.shared.updatePorts(host: id, session: session, listeners: listeners)
+                self?.portForwards.updateDiscoveredPorts(host: id, session: session, listeners: listeners)
+            }) { [weak self] status in
+                guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
+                handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
+            }
+        }
     }
 
     private func persistConnectionMetadata(for id: UUID, state: DroneConnectionState) {
@@ -1023,45 +1146,28 @@ extension DroneStore {
     }
 
     /// Returns the non-expired cached benchmark for `droneID`, clearing stale entries after 24 h.
-    func cachedBenchmark(
-        for droneID: UUID,
-        now: Date? = nil
-    ) async -> DroneThroughputBenchmarkResult? {
+    func cachedBenchmark(for droneID: UUID, now: Date? = nil) async -> DroneThroughputBenchmarkResult? {
         await flushPendingBenchmarkInvalidation(for: droneID)
-        let referenceNow = now ?? date()
-        let cached = await benchmarkCache.result(for: benchmarkKey(for: droneID), now: referenceNow)
+        let cached = await benchmarkCache.result(for: benchmarkKey(for: droneID), now: now ?? date())
         if cached == nil, benchmarks[droneID] != nil {
-            benchmarks.removeValue(forKey: droneID)
-            benchmarkGenerations.removeValue(forKey: droneID)
-            supervisors[droneID]?.updateBenchmarkDiagnostics(nil)
-            fleetScheduler.invalidateBenchmark(droneId: droneID)
+            benchmarks.removeValue(forKey: droneID); benchmarkGenerations.removeValue(forKey: droneID)
+            supervisors[droneID]?.updateBenchmarkDiagnostics(nil); fleetScheduler.invalidateBenchmark(droneId: droneID)
         }
         return cached
     }
 
-    /// Returns the cached benchmark when fresh, or runs a new probe when missing, expired (>24 h),
-    /// or invalidated after reconnect.
+    /// Returns the cached benchmark when fresh, or runs a new probe when missing, expired (>24 h), or invalidated after reconnect.
     func validBenchmarkOrRefresh(
-        for droneID: UUID,
-        probeBytes: Int? = nil,
-        chunkBytes: Int? = nil,
-        now: Date? = nil
+        for droneID: UUID, probeBytes: Int? = nil, chunkBytes: Int? = nil, now: Date? = nil
     ) async throws -> DroneThroughputBenchmarkResult {
-        if let cached = await cachedBenchmark(for: droneID, now: now) {
-            return cached
-        }
+        if let cached = await cachedBenchmark(for: droneID, now: now) { return cached }
         return try await runBenchmark(for: droneID, probeBytes: probeBytes, chunkBytes: chunkBytes)
     }
 
     /// Records an externally measured benchmark into cache, diagnostics, and scheduler.
-    func recordBenchmark(
-        _ result: DroneThroughputBenchmarkResult,
-        for droneID: UUID,
-        now: Date? = nil
-    ) async throws {
+    func recordBenchmark(_ result: DroneThroughputBenchmarkResult, for droneID: UUID, now: Date? = nil) async throws {
         await flushPendingBenchmarkInvalidation(for: droneID)
-        let generation = supervisors[droneID]?.currentGeneration ?? 0
-        try await storeBenchmarkResult(result, for: droneID, generation: generation, now: now ?? date())
+        try await storeBenchmarkResult(result, for: droneID, generation: supervisors[droneID]?.currentGeneration ?? 0, now: now ?? date())
     }
 
     /// Immediately invalidates cached throughput measurements for `droneID` (e.g., on reconnect).
@@ -1074,45 +1180,27 @@ extension DroneStore {
     /// Resolves effective git-bundle compression for `droneID` (§6): `.none` only for non-expired
     /// `.local` links, and `.zstd` for `.tailnet`, `.remote`, unmeasured, or expired links.
     func bundleCompression(
-        for droneID: UUID,
-        droneAdvertisedCompression: DroneBundleCompression = .none,
-        now: Date? = nil
+        for droneID: UUID, droneAdvertisedCompression: DroneBundleCompression = .none, now: Date? = nil
     ) async -> DroneBundleCompression {
         await flushPendingBenchmarkInvalidation(for: droneID)
         return await benchmarkCache.bundleCompression(
-            for: benchmarkKey(for: droneID),
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: now ?? date()
+            for: benchmarkKey(for: droneID), droneAdvertisedCompression: droneAdvertisedCompression, now: now ?? date()
         )
     }
 
     func formatBenchmarkDoctorOutput(
-        for droneID: UUID,
-        droneAdvertisedCompression: DroneBundleCompression? = nil,
-        now: Date? = nil
+        for droneID: UUID, droneAdvertisedCompression: DroneBundleCompression? = nil, now: Date? = nil
     ) async -> String? {
         await flushPendingBenchmarkInvalidation(for: droneID)
         guard let cached = await cachedBenchmark(for: droneID, now: now) else { return nil }
-        return DroneBenchmarkCache.formatDoctorOutput(
-            for: cached, droneId: droneID.uuidString,
-            droneAdvertisedCompression: droneAdvertisedCompression
-        )
+        return DroneBenchmarkCache.formatDoctorOutput(for: cached, droneId: droneID.uuidString, droneAdvertisedCompression: droneAdvertisedCompression)
     }
 
-    private func storeBenchmarkResult(
-        _ result: DroneThroughputBenchmarkResult,
-        for droneID: UUID,
-        generation: UInt64,
-        now: Date
-    ) async throws {
+    private func storeBenchmarkResult(_ result: DroneThroughputBenchmarkResult, for droneID: UUID, generation: UInt64, now: Date) async throws {
         try await benchmarkCache.store(result, for: benchmarkKey(for: droneID), now: now)
         let stored = await benchmarkCache.result(for: benchmarkKey(for: droneID), now: now)
         benchmarks[droneID] = stored
-        if stored != nil {
-            benchmarkGenerations[droneID] = generation
-        } else {
-            benchmarkGenerations.removeValue(forKey: droneID)
-        }
+        if stored != nil { benchmarkGenerations[droneID] = generation } else { benchmarkGenerations.removeValue(forKey: droneID) }
         supervisors[droneID]?.updateBenchmarkDiagnostics(stored)
         try? fleetScheduler.updateBenchmark(droneId: droneID, result: stored)
     }
@@ -1162,162 +1250,84 @@ extension DroneStore {
 // MARK: - §7 Fleet Scheduling, Heartbeat Tracking & Drain Rebalance
 
 extension DroneStore {
-    func updateDroneCapabilities(
-        for droneID: UUID,
-        supportedHarnesses: Set<String>? = nil,
-        hasAgentGrant: Bool? = nil
-    ) throws {
+    func updateDroneCapabilities(for droneID: UUID, supportedHarnesses: Set<String>? = nil, hasAgentGrant: Bool? = nil) throws {
         if let supportedHarnesses {
-            for harness in supportedHarnesses {
-                try DroneToolValidation.validate(harness: harness)
-            }
+            for harness in supportedHarnesses { try DroneToolValidation.validate(harness: harness) }
             nodeHarnesses[droneID] = supportedHarnesses
         }
-        if let hasAgentGrant {
-            nodeAgentGrants[droneID] = hasAgentGrant
-        }
-        if states[droneID]?.isConnected == true {
-            upsertSchedulerNode(for: droneID, at: date())
-            drainQueuedWork(now: date())
-        }
+        if let hasAgentGrant { nodeAgentGrants[droneID] = hasAgentGrant }
+        if states[droneID]?.isConnected == true { upsertSchedulerNode(for: droneID, at: date()); drainQueuedWork(now: date()) }
     }
 
     func scheduleWork(_ request: DroneFleetWorkRequest) throws -> DroneFleetScheduleDecision {
-        let now = date()
-        let decision = try fleetScheduler.schedule(request, now: now)
-        queuedWork = fleetScheduler.queuedItems(now: now)
-        return decision
+        let now = date(); let decision = try fleetScheduler.schedule(request, now: now)
+        queuedWork = fleetScheduler.queuedItems(now: now); return decision
     }
 
     @discardableResult
     func cancelQueuedWork(requestId: UUID) -> DroneFleetWorkRequest? {
         let cancelled = fleetScheduler.cancelQueued(requestId: requestId)
-        queuedWork = fleetScheduler.queuedItems(now: date())
-        return cancelled
+        queuedWork = fleetScheduler.queuedItems(now: date()); return cancelled
     }
 
     func rankedFleetNodes() -> [DroneFleetNodeSnapshot] { fleetScheduler.rankedNodes(now: date()) }
+    func eligibleIdleNodes(for request: DroneFleetWorkRequest? = nil) -> [DroneFleetNodeSnapshot] { fleetScheduler.eligibleIdleNodes(for: request, now: date()) }
 
-    func eligibleIdleNodes(for request: DroneFleetWorkRequest? = nil) -> [DroneFleetNodeSnapshot] {
-        fleetScheduler.eligibleIdleNodes(for: request, now: date())
-    }
-
-    /// Transitions `droneID` to `.draining` and immediately redirects queued or interrupted
-    /// work onto remaining idle fleet nodes (§7, Smoke Test #9).
     @discardableResult
-    func markDroneDraining(
-        _ droneID: UUID,
-        interruptedRequests: [DroneFleetWorkRequest] = []
-    ) throws -> DroneFleetRebalanceResult {
-        let now = date()
-        machineStatuses[droneID] = .draining
+    func markDroneDraining(_ droneID: UUID, interruptedRequests: [DroneFleetWorkRequest] = []) throws -> DroneFleetRebalanceResult {
+        let now = date(); machineStatuses[droneID] = .draining
         supervisors[droneID]?.applyMachineStatus(.draining, activeJobId: activeJobIDs[droneID])
-        let rebalance = try fleetScheduler.rebalanceAfterDrain(
-            drainingDroneId: droneID,
-            interruptedRequests: interruptedRequests,
-            now: now
-        )
-        lastDrainRebalance = rebalance
-        queuedWork = rebalance.stillQueued
-        for assignment in rebalance.reassigned {
-            onWorkAssigned?(assignment)
-        }
+        let rebalance = try fleetScheduler.rebalanceAfterDrain(drainingDroneId: droneID, interruptedRequests: interruptedRequests, now: now)
+        lastDrainRebalance = rebalance; queuedWork = rebalance.stillQueued
+        for assignment in rebalance.reassigned { onWorkAssigned?(assignment) }
         return rebalance
     }
 
-    /// Resumes a drained Drone back to `.idle` (when connected with no active job) and
-    /// immediately drains queued fleet work onto it.
     func resumeDrone(_ droneID: UUID) {
         guard states[droneID]?.isConnected == true else { return }
-        let now = date()
-        let nextStatus: DroneMachineStatus = activeJobIDs[droneID] == nil ? .idle : .busy
-        machineStatuses[droneID] = nextStatus
-        supervisors[droneID]?.applyMachineStatus(nextStatus, activeJobId: activeJobIDs[droneID])
+        let now = date(); let nextStatus: DroneMachineStatus = activeJobIDs[droneID] == nil ? .idle : .busy
+        machineStatuses[droneID] = nextStatus; supervisors[droneID]?.applyMachineStatus(nextStatus, activeJobId: activeJobIDs[droneID])
         upsertSchedulerNode(for: droneID, at: now)
-        if nextStatus == .idle {
-            drainQueuedWork(now: now)
-        }
+        if nextStatus == .idle { drainQueuedWork(now: now) }
     }
 
-    private func handleDroneConnected(
-        id: UUID,
-        peer: DroneAuthenticatedPeer,
-        supervisor: DroneWorkerSupervisor
-    ) {
-        let generation = supervisor.currentGeneration
-        let previousGeneration = connectedGenerations[id]
-        let isNewConnection = previousGeneration != generation
-        if isNewConnection {
+    private func handleDroneConnected(id: UUID, peer: DroneAuthenticatedPeer, supervisor: DroneWorkerSupervisor, wasDisconnected: Bool = false) {
+        let generation = supervisor.currentGeneration; let previousGeneration = connectedGenerations[id]
+        if previousGeneration != generation || wasDisconnected {
             connectedGenerations[id] = generation
-            if previousGeneration != nil || benchmarkGenerations[id] != generation {
-                markBenchmarkInvalidatedOnReconnect(for: id)
-            }
+            if previousGeneration != nil || benchmarkGenerations[id] != generation { markBenchmarkInvalidatedOnReconnect(for: id) }
             applyPeerCapabilityHints(peer.hello.capabilities, for: id)
-            machineStatuses[id] = supervisor.machineStatus
-            activeJobIDs[id] = supervisor.activeJobId
-            let now = date()
-            upsertSchedulerNode(for: id, at: now)
-            drainQueuedWork(now: now)
+            machineStatuses[id] = supervisor.machineStatus; activeJobIDs[id] = supervisor.activeJobId
+            let now = date(); upsertSchedulerNode(for: id, at: now); drainQueuedWork(now: now)
             portForwards.handleConnected(host: id)
         }
     }
 
     private func handleDroneDisconnected(id: UUID) {
-        eventTasks.removeValue(forKey: id)?.cancel()
-        portForwards.handleDisconnected(host: id)
-        LocalServerCatalog.shared.clearPorts(host: id)
-        markBenchmarkInvalidatedOnReconnect(for: id)
-        machineStatuses.removeValue(forKey: id)
-        activeJobIDs.removeValue(forKey: id)
-        cpuSamples.remove(id)
-        fleetScheduler.removeNode(droneId: id)
-        queuedWork = fleetScheduler.queuedItems(now: date())
+        eventTasks.removeValue(forKey: id)?.cancel(); portForwards.handleDisconnected(host: id)
+        LocalServerCatalog.shared.clearPorts(host: id); markBenchmarkInvalidatedOnReconnect(for: id)
+        machineStatuses.removeValue(forKey: id); activeJobIDs.removeValue(forKey: id); cpuSamples.remove(id)
+        fleetScheduler.removeNode(droneId: id); queuedWork = fleetScheduler.queuedItems(now: date())
     }
 
-    private func handleMachineHeartbeat(
-        id: UUID,
-        heartbeat: DroneHeartbeatBody,
-        at timestamp: Date
-    ) {
-        let previousStatus = machineStatuses[id]
-        let previousJobId = activeJobIDs[id]
-        machineStatuses[id] = heartbeat.status
-        activeJobIDs[id] = heartbeat.activeJobId
-
-        if fleetScheduler.node(for: id) == nil {
-            upsertSchedulerNode(for: id, at: timestamp)
-        }
+    private func handleMachineHeartbeat(id: UUID, heartbeat: DroneHeartbeatBody, at timestamp: Date) {
+        let previousStatus = machineStatuses[id]; let previousJobId = activeJobIDs[id]
+        machineStatuses[id] = heartbeat.status; activeJobIDs[id] = heartbeat.activeJobId
+        if fleetScheduler.node(for: id) == nil { upsertSchedulerNode(for: id, at: timestamp) }
         try? fleetScheduler.updateHeartbeat(droneId: id, heartbeat: heartbeat, at: timestamp)
-
         if isRunning { refreshCPU(on: id, minInterval: runningJobs(on: id) > 0 ? .seconds(5) : .seconds(10)) } else if runningJobs(on: id) > 0 { refreshCPU(on: id) }
-
-        if let finishedJobId = previousJobId,
-           heartbeat.activeJobId != finishedJobId || heartbeat.status == .idle,
+        if let finishedJobId = previousJobId, heartbeat.activeJobId != finishedJobId || heartbeat.status == .idle,
            let workspaceId = activeWorkspaceByJobID.removeValue(forKey: finishedJobId) {
-            Task { [weak self] in
-                _ = try? await self?.recordJobComplete(workspaceId: workspaceId, jobId: finishedJobId)
-            }
+            Task { [weak self] in _ = try? await self?.recordJobComplete(workspaceId: workspaceId, jobId: finishedJobId) }
         }
-
         if heartbeat.status == .draining, previousStatus != .draining {
-            if let rebalance = try? fleetScheduler.rebalanceAfterDrain(
-                drainingDroneId: id,
-                now: timestamp
-            ) {
-                lastDrainRebalance = rebalance
-                queuedWork = rebalance.stillQueued
-                for assignment in rebalance.reassigned {
-                    onWorkAssigned?(assignment)
-                }
+            if let rebalance = try? fleetScheduler.rebalanceAfterDrain(drainingDroneId: id, now: timestamp) {
+                lastDrainRebalance = rebalance; queuedWork = rebalance.stillQueued
+                for assignment in rebalance.reassigned { onWorkAssigned?(assignment) }
             }
             return
         }
-
-        if heartbeat.status == .idle {
-            drainQueuedWork(now: timestamp)
-        } else {
-            queuedWork = fleetScheduler.queuedItems(now: timestamp)
-        }
+        if heartbeat.status == .idle { drainQueuedWork(now: timestamp) } else { queuedWork = fleetScheduler.queuedItems(now: timestamp) }
     }
 
     private func upsertSchedulerNode(for id: UUID, at timestamp: Date) {
@@ -1446,13 +1456,9 @@ extension DroneStore {
 // MARK: - §9 Atomic Worktree Registry (`worktrees.json`)
 
 extension DroneStore {
-    /// Reloads `worktrees.json` from disk to recover every workspace's last drone,
-    /// last synced tip, and active job ID after a Pilot restart or crash.
     @discardableResult
     func recoverWorktrees() async -> [String: DroneWorktreeRecord] {
-        do {
-            return try await loadWorktreeRecoveryMap()
-        } catch {
+        do { return try await loadWorktreeRecoveryMap() } catch {
             worktreeRecoveryError = "Worktree recovery map could not be loaded."
             return worktreeRecords
         }
@@ -1461,30 +1467,16 @@ extension DroneStore {
     @discardableResult
     func loadWorktreeRecoveryMap() async throws -> [String: DroneWorktreeRecord] {
         let recovered = try await worktreeRegistry.loadRecoveryMap()
-        worktreeRecords = recovered
-        worktreeRecoveryError = nil
-        activeWorkspaceByJobID.removeAll()
-        for record in recovered.values {
-            for activeJobId in record.jobs {
-                activeWorkspaceByJobID[activeJobId] = record.workspaceId
-            }
-        }
+        worktreeRecords = recovered; worktreeRecoveryError = nil; activeWorkspaceByJobID.removeAll()
+        for record in recovered.values { for activeJobId in record.jobs { activeWorkspaceByJobID[activeJobId] = record.workspaceId } }
         return recovered
     }
 
     @discardableResult
-    func recordJobComplete(
-        workspaceId: String,
-        jobId: String? = nil
-    ) async throws -> DroneWorktreeRecord {
-        let updated = try await worktreeRegistry.recordJobComplete(
-            workspaceId: workspaceId,
-            jobId: jobId
-        )
+    func recordJobComplete(workspaceId: String, jobId: String? = nil) async throws -> DroneWorktreeRecord {
+        let updated = try await worktreeRegistry.recordJobComplete(workspaceId: workspaceId, jobId: jobId)
         worktreeRecords[workspaceId] = updated
-        if let jobId {
-            activeWorkspaceByJobID.removeValue(forKey: jobId)
-        }
+        if let jobId { activeWorkspaceByJobID.removeValue(forKey: jobId) }
         return updated
     }
 
