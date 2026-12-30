@@ -6,6 +6,186 @@ from collections import defaultdict
 
 from .common import format_bytes, format_metric_value, round_metric
 
+# Calibrated CI performance regression gates (hard ceilings / floors).
+# Each tuple is (metric_key, comparator, threshold, unit, suite, description).
+PERFORMANCE_GATES: tuple[tuple[str, str, float, str, str, str], ...] = (
+    (
+        "transport.drone.window_update_amplification_pct",
+        "<=",
+        10.0,
+        "%",
+        "transport",
+        "Coalesced .windowUpdate return frames as % of 100 small .output chunks (baseline 100%)",
+    ),
+    (
+        "transport.drone.rtt_input_under_bulk_flood_p95_ms",
+        "<=",
+        5.0,
+        "ms",
+        "transport",
+        "Interactive .input p95 RTT under concurrent bulk .transferChunk flood (target <= 2.0 ms, CI headroom 5.0 ms)",
+    ),
+    (
+        "transport.drone.rtt_exec_input_under_bulk_flood_p95_ms",
+        "<=",
+        5.0,
+        "ms",
+        "transport",
+        "Warm .execInput p95 RTT under concurrent bulk .transferChunk flood (target <= 2.0 ms, CI headroom 5.0 ms)",
+    ),
+    (
+        "transport.drone.bulk_32mib_mbps",
+        ">=",
+        150.0,
+        "MB/s",
+        "transport",
+        "Live loopback 32 MiB pipelined bulk throughput floor (baseline 116.8 MB/s)",
+    ),
+    (
+        "transport.drone.scrubber_utf8_to_ascii_ratio",
+        "<=",
+        1.8,
+        "x",
+        "transport",
+        "DroneSecretScrubber clean 64 KiB UTF-8 / ASCII latency ratio (baseline 4.3x-4.9x)",
+    ),
+    (
+        "transport.drone.reconnect_failover_loopback_ms",
+        "<=",
+        1500.0,
+        "ms",
+        "transport",
+        "Live loopback drop -> reconnect & authenticated .heartbeat echo recovery ceiling",
+    ),
+    (
+        "packets.drone.negotiated.transfer_read_256kb_text",
+        "<=",
+        2048.0,
+        "bytes",
+        "packets",
+        "Negotiated transfer.v2 binary+LZFSE 256 KiB text .readData ceiling (baseline 349,698 B)",
+    ),
+    (
+        "packets.drone.negotiated.exec_output_64kb_text",
+        "<=",
+        2048.0,
+        "bytes",
+        "packets",
+        "Negotiated binary.v1+LZ4 64 KiB text .execOutput ceiling (baseline 65,594 B)",
+    ),
+    (
+        "packets.framelink.annotation_5000pts",
+        "<=",
+        15000.0,
+        "bytes",
+        "packets",
+        "FrameLink LZFSE 5,000-point PencilKit annotation ceiling (baseline 105,873 B)",
+    ),
+    (
+        "packets.framelink.dashboard_actions_20",
+        "<=",
+        1200.0,
+        "bytes",
+        "packets",
+        "FrameLink LZFSE 20-run Actions dashboard envelope ceiling (baseline 6,352 B)",
+    ),
+    (
+        "packets.session_30m.drone_coding_kb",
+        "<=",
+        4096.0,
+        "KB",
+        "packets",
+        "Weighted 30-min bidirectional Drone coding session wire budget ceiling",
+    ),
+)
+
+
+def check_gates(report: dict, *, require_all: bool = False) -> dict:
+    """Evaluate calibrated CI performance regression gates against a benchmark report."""
+    metrics: dict[str, dict] = report.get("metrics") or {}
+    suites_present = set(report.get("suites_run") or [])
+    for entry in metrics.values():
+        suite_name = entry.get("suite")
+        if suite_name:
+            suites_present.add(suite_name)
+
+    results: list[dict] = []
+    passed_count = 0
+    failed_count = 0
+    missing_count = 0
+    skipped_count = 0
+
+    for key, op, threshold, unit, suite, description in PERFORMANCE_GATES:
+        entry = metrics.get(key)
+        if entry is None:
+            if require_all or not suites_present or suite in suites_present:
+                status = "MISSING"
+                missing_count += 1
+            else:
+                status = "SKIP"
+                skipped_count += 1
+            results.append({
+                "key": key,
+                "suite": suite,
+                "op": op,
+                "threshold": threshold,
+                "unit": unit,
+                "observed": None,
+                "status": status,
+                "description": description,
+            })
+            continue
+
+        observed = float(entry["value"])
+        ok = (observed <= threshold) if op == "<=" else (observed >= threshold)
+        status = "PASS" if ok else "FAIL"
+        if ok:
+            passed_count += 1
+        else:
+            failed_count += 1
+        results.append({
+            "key": key,
+            "suite": suite,
+            "op": op,
+            "threshold": threshold,
+            "unit": unit,
+            "observed": round_metric(observed),
+            "status": status,
+            "description": description,
+        })
+
+    return {
+        "passed": failed_count == 0 and missing_count == 0,
+        "summary": {
+            "total": len(results),
+            "passed": passed_count,
+            "failed": failed_count,
+            "missing": missing_count,
+            "skipped": skipped_count,
+        },
+        "results": results,
+    }
+
+
+def format_gates_markdown(gate_report: dict) -> str:
+    s = gate_report["summary"]
+    status_label = "PASS" if gate_report["passed"] else "FAIL"
+    lines = [
+        "## Performance Regression Gates",
+        "",
+        f"- Overall: **{status_label}** ({s['passed']} passed, {s['failed']} failed, "
+        f"{s['missing']} missing, {s['skipped']} skipped)",
+        "",
+        "| Metric | Observed | Gate | Status |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    for row in gate_report["results"]:
+        obs = "missing" if row["observed"] is None else format_metric_value(row["observed"], row["unit"])
+        lim = f"{row['op']} {format_metric_value(row['threshold'], row['unit'])}"
+        lines.append(f"| `{row['key']}` | {obs} | {lim} | **{row['status']}** |")
+    lines.append("")
+    return "\n".join(lines)
+
 
 def _detail_delta(b_details: dict, c_details: dict, field: str) -> dict | None:
     b_raw = b_details.get(field)
@@ -457,18 +637,22 @@ def render_report_markdown(report: dict) -> str:
             lines.append(f"| **{area}** | `{measured}` | {note} |")
         lines.append("")
 
-    suite_order = ["coldstart", "artifacts", "packets", "protocols", "files", "notes", "ui", "web", "rendezvous", "build"]
+    suite_order = [
+        "coldstart", "artifacts", "packets", "protocols", "transport",
+        "files", "notes", "ui", "web", "rendezvous", "build",
+    ]
     suite_titles = {
         "coldstart": "1. Cold Start (macOS, iOS, iPadOS, watchOS, Drone)",
         "artifacts": "2. Bundle, Binary, Framework & Resource Sizes",
         "packets": "3. Wire Packet Sizes, Protocol Overhead, Bandwidth & ActivityKit 4 KB Audit",
         "protocols": "4. Protocol, Crypto, Serialization & Storage Throughput",
-        "files": "5. File Loading, Indexing, Fuzzy Search, Parsing, Redaction & Git",
-        "notes": "6. Notes Editor Keystroke & Layout Latency",
-        "ui": "7. Pilot AppKit UI Presentation, Interaction & Main-Actor Stalls",
-        "web": "8. Web Landing Page (`workers/web`) Assets, Compression & Transfer Budgets",
-        "rendezvous": "9. Rendezvous Worker & Durable Objects (`workers/rendezvous`)",
-        "build": "10. Apple CI Clean Build & Test Reuse",
+        "transport": "5. Live Loopback DroneLANTransport Throughput, Loaded RTT, Scrubber & Failover",
+        "files": "6. File Loading, Indexing, Fuzzy Search, Parsing, Redaction & Git",
+        "notes": "7. Notes Editor Keystroke & Layout Latency",
+        "ui": "8. Pilot AppKit UI Presentation, Interaction & Main-Actor Stalls",
+        "web": "9. Web Landing Page (`workers/web`) Assets, Compression & Transfer Budgets",
+        "rendezvous": "10. Rendezvous Worker & Durable Objects (`workers/rendezvous`)",
+        "build": "11. Apple CI Clean Build & Test Reuse",
     }
 
     grouped: dict[str, dict[str, list[tuple[str, dict]]]] = defaultdict(lambda: defaultdict(list))

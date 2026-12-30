@@ -28,7 +28,7 @@ enum CoreBenchmarkCLI {
             }
 
             let requested: [String] = suiteArg == "all"
-                ? ["packets", "protocols", "files"]
+                ? ["packets", "protocols", "files", "transport"]
                 : suiteArg.split(separator: ",").map(String.init)
 
             let recorder = MetricRecorder()
@@ -40,6 +40,8 @@ enum CoreBenchmarkCLI {
                     try ProtocolBenchmarks.run(into: recorder)
                 case "files":
                     try await FileBenchmarks.run(into: recorder, repoRoot: repoRoot)
+                case "transport":
+                    try await TransportBenchmarks.run(into: recorder)
                 default:
                     fputs("Unknown CoreBenchmark suite: \(suite)\n", stderr)
                     exit(2)
