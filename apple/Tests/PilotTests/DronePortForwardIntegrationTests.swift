@@ -235,6 +235,290 @@ struct DronePortForwardIntegrationTests {
         #expect(DronePortForwards.matchingListener(for: try #require(URL(string: "http://[::1]:3000/")), in: [v4]) == nil)
     }
 
+    // MARK: - TCP_NODELAY, Batched ACKs, and Fail-Closed Loopback SOCKS5 Proxy (#558)
+
+    @Test func portForwardsConfiguresTCPNoDelayKeepaliveAndReadChunkSize() throws {
+        let params = DronePortForwards.makeTCPParameters()
+        #expect(!params.includePeerToPeer)
+        let tcp = try #require(params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)
+        #expect(tcp.noDelay)
+        #expect(tcp.enableKeepalive)
+        #expect(tcp.keepaliveIdle == 15)
+        #expect(tcp.keepaliveInterval == 5)
+        #expect(tcp.keepaliveCount == 3)
+        #expect(DronePortForwards.localReadChunkBytes >= 65_536)
+        #expect(DronePortForwards.ackBatchBytes == 256 * 1_024)
+        #expect(DronePortForwards.ackBatchChunks == 16)
+        #expect(DronePortForwards.ackFlushInterval == .milliseconds(20))
+    }
+
+    @Test func portForwardAckBatcherAndRelayReduceAckCountByAtLeast85PercentOnBurst() async throws {
+        // 1. Direct batcher burst test: 128 chunks of 8 KiB (1 MiB) -> >= 85% fewer ACKs.
+        let ackRecorder = AckCursorRecorder()
+        let batcher = DronePortForwardAckBatcher(
+            byteThreshold: DronePortForwards.ackBatchBytes,
+            chunkThreshold: DronePortForwards.ackBatchChunks,
+            flushInterval: .milliseconds(20)
+        ) { cursor in
+            ackRecorder.record(cursor)
+        }
+        var offset: UInt64 = 0
+        for seq in UInt64(1) ... 128 {
+            offset += 8_192
+            await batcher.recordProcessed(end: DroneTerminalCursor(sequence: seq, offset: offset), byteCount: 8_192)
+        }
+        await batcher.finish()
+        let directAcks = ackRecorder.cursors
+        #expect(directAcks.count <= 16)
+        #expect(Double(directAcks.count) <= 128.0 * 0.15)
+        #expect(directAcks.last?.offset == offset)
+
+        // 2. Small payload timer flush (20ms idle flush without EOF).
+        let timerRecorder = AckCursorRecorder()
+        let timerBatcher = DronePortForwardAckBatcher(
+            byteThreshold: DronePortForwards.ackBatchBytes,
+            chunkThreshold: DronePortForwards.ackBatchChunks,
+            flushInterval: .milliseconds(20)
+        ) { cursor in
+            timerRecorder.record(cursor)
+        }
+        await timerBatcher.recordProcessed(end: DroneTerminalCursor(sequence: 1, offset: 512), byteCount: 512)
+        for _ in 0 ..< 50 where timerRecorder.cursors.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(timerRecorder.cursors.count == 1)
+        #expect(timerRecorder.cursors.first?.offset == 512)
+
+        // 3. End-to-end live relay burst: 64 chunks of 4 KiB (256 KiB total) over DronePortForwards.
+        let chunkCount = 64
+        let chunkSize = 4_096
+        let expectedBody = Data(repeating: 0x41, count: chunkCount * chunkSize)
+        let burstServer = try LoopbackChunkedBurstFixture(chunkCount: chunkCount, chunkSize: chunkSize)
+        defer { burstServer.stop() }
+        let remotePort = try await burstServer.waitUntilReady()
+
+        let harness = try await ForwardTestHarness()
+        defer { harness.tearDown() }
+        harness.connection.pumpChunkSize = chunkSize
+        let session = UUID()
+        let listener = DroneSessionPort(sessionID: session, port: remotePort, bindFamily: "ipv4", pid: 612, processName: "vite")
+        harness.setListeners([listener], for: session)
+
+        let opened = try await harness.store.portForwards.open(host: harness.droneID, target: listener, local: nil, launchBrowser: false)
+        guard case .integer(let localPortRaw) = opened.fields?["local_port"], let localPort = UInt16(exactly: localPortRaw) else {
+            Issue.record("Expected local_port")
+            return
+        }
+        let received = try await Self.loopbackExchange(port: localPort, payload: Data("GET /burst HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8))
+        #expect(received == expectedBody)
+        let outputChunksSent = harness.connection.outputChunksSent
+        let ackCount = harness.connection.acknowledgeCount
+        #expect(outputChunksSent >= 32)
+        #expect(ackCount >= 1)
+        #expect(Double(ackCount) <= Double(outputChunksSent) * 0.15)
+    }
+
+    @Test func loopbackSOCKS5ProxyAcceptsLoopbackConnectAndRejectsExternalHostsAndMismatchedUID() async throws {
+        // Pure destination validator coverage.
+        #expect(try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x01, addressBytes: Data([127, 0, 0, 1]), port: 3_000) == .loopback(port: 3_000, ipv6: false))
+        #expect(try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x04, addressBytes: Data(repeating: 0, count: 15) + Data([1]), port: 5_173) == .loopback(port: 5_173, ipv6: true))
+        #expect(try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x03, addressBytes: Data("localhost".utf8), port: 8_080) == .loopback(port: 8_080, ipv6: false))
+        #expect(try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x03, addressBytes: Data("127.0.0.1".utf8), port: 8_080) == .loopback(port: 8_080, ipv6: false))
+        #expect(try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x03, addressBytes: Data("::1".utf8), port: 8_080) == .loopback(port: 8_080, ipv6: true))
+
+        #expect(throws: DroneLoopbackSOCKS5Proxy.HandshakeError.addressNotAllowed) {
+            _ = try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x03, addressBytes: Data("example.com".utf8), port: 80)
+        }
+        #expect(throws: DroneLoopbackSOCKS5Proxy.HandshakeError.addressNotAllowed) {
+            _ = try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x01, addressBytes: Data([1, 1, 1, 1]), port: 443)
+        }
+        #expect(throws: DroneLoopbackSOCKS5Proxy.HandshakeError.addressNotAllowed) {
+            _ = try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x01, addressBytes: Data([127, 0, 0, 2]), port: 3_000)
+        }
+        #expect(throws: DroneLoopbackSOCKS5Proxy.HandshakeError.addressNotAllowed) {
+            _ = try DroneLoopbackSOCKS5Proxy.validateConnectDestination(addressType: 0x03, addressBytes: Data("localhost.evil.com".utf8), port: 80)
+        }
+
+        // Live SOCKS5 proxy backed by ForwardTestHarness (real PROC_PIDFDSOCKETINFO same-UID verification!).
+        let backend = try LoopbackHTTPFixture(body: Data("hello-via-socks5".utf8))
+        defer { backend.stop() }
+        let remotePort = try await backend.waitUntilReady()
+
+        let harness = try await ForwardTestHarness()
+        defer { harness.tearDown() }
+        let session = UUID()
+        let listener = DroneSessionPort(sessionID: session, port: remotePort, bindFamily: "ipv4", pid: 707, processName: "vite")
+        harness.setListeners([listener], for: session)
+
+        let openedProxy = try await harness.store.portForwards.openSOCKS5Proxy(host: harness.droneID, session: session)
+        defer { harness.store.portForwards.closeSOCKS5Proxy(openedProxy.id, on: harness.droneID) }
+
+        // 1. CONNECT 127.0.0.1:<remotePort> succeeds and relays HTTP response.
+        let ipv4Result = try await Self.socks5ConnectExchange(
+            proxyPort: openedProxy.port,
+            cmd: 0x01,
+            atyp: 0x01,
+            address: Data([127, 0, 0, 1]),
+            targetPort: remotePort,
+            payload: Data("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        )
+        #expect(ipv4Result.replyCode == 0x00)
+        #expect(String(decoding: ipv4Result.body, as: UTF8.self).contains("hello-via-socks5"))
+
+        // 2. CONNECT localhost:<remotePort> (ATYP=0x03 domain) succeeds.
+        let domainResult = try await Self.socks5ConnectExchange(
+            proxyPort: openedProxy.port,
+            cmd: 0x01,
+            atyp: 0x03,
+            address: Data([UInt8("localhost".utf8.count)]) + Data("localhost".utf8),
+            targetPort: remotePort,
+            payload: Data("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8)
+        )
+        #expect(domainResult.replyCode == 0x00)
+        #expect(String(decoding: domainResult.body, as: UTF8.self).contains("hello-via-socks5"))
+
+        let forwardOpensBeforeReject = harness.connection.portForwardOpenCount
+
+        // 3. CONNECT example.com:80 is rejected fail-closed with REP=0x02 (not allowed by ruleset).
+        let externalDomain = try await Self.socks5ConnectExchange(
+            proxyPort: openedProxy.port,
+            cmd: 0x01,
+            atyp: 0x03,
+            address: Data([UInt8("example.com".utf8.count)]) + Data("example.com".utf8),
+            targetPort: 80,
+            payload: Data()
+        )
+        #expect(externalDomain.replyCode == 0x02)
+
+        // 4. CONNECT 1.1.1.1:443 is rejected fail-closed with REP=0x02.
+        let externalIP = try await Self.socks5ConnectExchange(
+            proxyPort: openedProxy.port,
+            cmd: 0x01,
+            atyp: 0x01,
+            address: Data([1, 1, 1, 1]),
+            targetPort: 443,
+            payload: Data()
+        )
+        #expect(externalIP.replyCode == 0x02)
+
+        // 5. Unsupported BIND command (0x02) is rejected with REP=0x07.
+        let bindReject = try await Self.socks5ConnectExchange(
+            proxyPort: openedProxy.port,
+            cmd: 0x02,
+            atyp: 0x01,
+            address: Data([127, 0, 0, 1]),
+            targetPort: remotePort,
+            payload: Data()
+        )
+        #expect(bindReject.replyCode == 0x07)
+        #expect(harness.connection.portForwardOpenCount == forwardOpensBeforeReject)
+
+        // 6. Non-matching OS UID is rejected fail-closed before SOCKS5 greeting reply.
+        let uidRejectedProxy = try DroneLoopbackSOCKS5Proxy(
+            peerVerifier: { _, _ in false },
+            openPipe: { _, _ in throw DroneTransportError.remoteRejected }
+        )
+        defer { uidRejectedProxy.stop() }
+        let rejectedPort = try await uidRejectedProxy.start()
+        let closedWithoutReply = try await Self.socks5GreetingRejected(proxyPort: rejectedPort)
+        #expect(closedWithoutReply)
+    }
+
+    private static func socks5ConnectExchange(
+        proxyPort: UInt16,
+        cmd: UInt8,
+        atyp: UInt8,
+        address: Data,
+        targetPort: UInt16,
+        payload: Data
+    ) async throws -> (replyCode: UInt8, body: Data) {
+        try await Task.detached {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            defer { close(fd) }
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            addr.sin_port = proxyPort.bigEndian
+            let connected = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            guard connected == 0 else { throw POSIXError(.ECONNREFUSED) }
+
+            func writeAll(_ data: Data) throws {
+                try data.withUnsafeBytes { raw in
+                    var off = 0
+                    while off < raw.count {
+                        let n = Darwin.write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
+                        if n > 0 { off += n } else if errno == EINTR { continue } else { throw POSIXError(.EIO) }
+                    }
+                }
+            }
+            func readExact(_ count: Int) throws -> [UInt8] {
+                var out = [UInt8](repeating: 0, count: count)
+                var got = 0
+                while got < count {
+                    let n = out.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!.advanced(by: got), count - got) }
+                    if n > 0 { got += n } else if n == 0 { throw POSIXError(.ECONNRESET) } else if errno == EINTR { continue } else { throw POSIXError(.EIO) }
+                }
+                return out
+            }
+
+            try writeAll(Data([0x05, 0x01, 0x00]))
+            let greetingReply = try readExact(2)
+            guard greetingReply == [0x05, 0x00] else { throw POSIXError(.EACCES) }
+
+            var request = Data([0x05, cmd, 0x00, atyp])
+            request.append(address)
+            request.append(UInt8(targetPort >> 8))
+            request.append(UInt8(targetPort & 0xFF))
+            try writeAll(request)
+
+            let reply = try readExact(10)
+            guard reply[0] == 0x05 else { throw POSIXError(.EPROTO) }
+            let rep = reply[1]
+            guard rep == 0x00 else { return (rep, Data()) }
+
+            if !payload.isEmpty { try writeAll(payload) }
+            _ = shutdown(fd, SHUT_WR)
+            var result = Data()
+            var buf = [UInt8](repeating: 0, count: 4_096)
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 { result.append(contentsOf: buf[0 ..< n]) } else { break }
+            }
+            return (rep, result)
+        }.value
+    }
+
+    private static func socks5GreetingRejected(proxyPort: UInt16) async throws -> Bool {
+        try await Task.detached {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            defer { close(fd) }
+            var timeout = timeval(tv_sec: 3, tv_usec: 0)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            addr.sin_port = proxyPort.bigEndian
+            let connected = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            guard connected == 0 else { return true }
+            let greeting = Data([0x05, 0x01, 0x00])
+            _ = greeting.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+            var buf = [UInt8](repeating: 0, count: 16)
+            let n = Darwin.read(fd, &buf, buf.count)
+            return n <= 0
+        }.value
+    }
+
     // MARK: - Helpers
 
     private static func reserveUnusedLoopbackPort() throws -> UInt16 {
@@ -382,6 +666,18 @@ private final class ForwardFakeConnection: DroneConnection, @unchecked Sendable 
     private var pendingStreams: [UUID: (port: UInt16, ipv6: Bool)] = [:]
     private let queue = DispatchQueue(label: "test.pilot.forward.fake")
     private var portOverride: [UInt16: UInt16] = [:]
+    private var _acknowledgeCount = 0
+    private var _outputChunksSent = 0
+    private var _portForwardOpenCount = 0
+    private var _pumpChunkSize = 32_768
+
+    var acknowledgeCount: Int { lock.withLock { _acknowledgeCount } }
+    var outputChunksSent: Int { lock.withLock { _outputChunksSent } }
+    var portForwardOpenCount: Int { lock.withLock { _portForwardOpenCount } }
+    var pumpChunkSize: Int {
+        get { lock.withLock { _pumpChunkSize } }
+        set { lock.withLock { _pumpChunkSize = max(1, newValue) } }
+    }
 
     func setPortOverride(_ from: UInt16, to: UInt16) {
         lock.withLock { portOverride[from] = to }
@@ -405,9 +701,14 @@ private final class ForwardFakeConnection: DroneConnection, @unchecked Sendable 
         case .portForwardOpen:
             guard let reqID = envelope.requestID, case .forwardPort(let target) = envelope.body else { return }
             let streamID = DroneSessionID()
-            let actualPort = lock.withLock { portOverride[target.port] ?? target.port }
+            let actualPort = lock.withLock { () -> UInt16 in
+                _portForwardOpenCount += 1
+                return portOverride[target.port] ?? target.port
+            }
             lock.withLock { pendingStreams[streamID.rawValue] = (actualPort, target.bindFamily == "ipv6") }
             enqueue(DroneEnvelope(kind: .portForwardReady, requestID: reqID, sessionID: streamID))
+        case .acknowledge:
+            lock.withLock { _acknowledgeCount += 1 }
         case .attach:
             guard let reqID = envelope.requestID, let session = envelope.sessionID else { return }
             let streamSpec = lock.withLock { pendingStreams.removeValue(forKey: session.rawValue) }
@@ -445,11 +746,13 @@ private final class ForwardFakeConnection: DroneConnection, @unchecked Sendable 
     }
 
     private func pump(_ conn: NWConnection, id: DroneSessionID, sequence: UInt64, offset: UInt64) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, _, done, error in
+        let maxLen = pumpChunkSize
+        conn.receive(minimumIncompleteLength: 1, maximumLength: maxLen) { [weak self] data, _, done, error in
             guard let self else { return }
             var nextSeq = sequence
             var nextOff = offset
             if let data, !data.isEmpty {
+                self.lock.withLock { self._outputChunksSent += 1 }
                 self.enqueue(DroneEnvelope(kind: .output, sessionID: id, body: .output(DroneOutputBody(
                     sequence: nextSeq, offset: nextOff, data: data, isFinal: done || error != nil
                 ))))
@@ -552,4 +855,70 @@ private final class LoopbackHTTPFixture: @unchecked Sendable {
     }
 
     func stop() { listener.cancel() }
+}
+
+private final class AckCursorRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [DroneTerminalCursor] = []
+    var cursors: [DroneTerminalCursor] { lock.withLock { recorded } }
+    func record(_ cursor: DroneTerminalCursor) { lock.withLock { recorded.append(cursor) } }
+}
+
+private final class LoopbackChunkedBurstFixture: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.pilot.burst.fixture")
+    private let lock = NSLock()
+    private var readyPort: UInt16?
+    private var waiters: [CheckedContinuation<UInt16, Error>] = []
+    private var connections: [NWConnection] = []
+
+    init(chunkCount: Int, chunkSize: Int) throws {
+        let params = DronePortForwards.makeTCPParameters()
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        listener = try NWListener(using: params)
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state, let port = listener.port?.rawValue {
+                let pending = lock.withLock { () -> [CheckedContinuation<UInt16, Error>] in
+                    readyPort = port
+                    defer { waiters.removeAll() }
+                    return waiters
+                }
+                pending.forEach { $0.resume(returning: port) }
+            }
+        }
+        let chunk = Data(repeating: 0x41, count: chunkSize)
+        listener.newConnectionHandler = { [weak self, queue] conn in
+            self?.lock.withLock { self?.connections.append(conn) }
+            conn.start(queue: queue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { _, _, _, _ in
+                for _ in 0 ..< chunkCount {
+                    conn.send(content: chunk, completion: .contentProcessed { _ in })
+                }
+                conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+            }
+        }
+        listener.start(queue: queue)
+    }
+
+    func waitUntilReady() async throws -> UInt16 {
+        if let port = lock.withLock({ readyPort }) { return port }
+        return try await withCheckedThrowingContinuation { continuation in
+            let existing = lock.withLock { () -> UInt16? in
+                if let port = readyPort { return port }
+                waiters.append(continuation)
+                return nil
+            }
+            if let existing { continuation.resume(returning: existing) }
+        }
+    }
+
+    func stop() {
+        listener.cancel()
+        let active = lock.withLock { () -> [NWConnection] in
+            defer { connections.removeAll() }
+            return connections
+        }
+        active.forEach { $0.cancel() }
+    }
 }

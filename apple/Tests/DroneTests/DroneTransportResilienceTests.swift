@@ -357,6 +357,117 @@ struct DroneTransportResilienceTests {
         #expect(!okSnapshot.hasLowMTUWarning)
     }
 
+    @Test("Tailscale path probe returns cached state non-blockingly, coalesces background refreshes, and reads LocalAPI Unix socket")
+    func tailscalePathProbeNonBlockingCacheAndLocalAPISocket() async throws {
+        let statusJSON = Data("""
+        {
+          "BackendState": "Running",
+          "Peer": {
+            "nodekey:direct": {
+              "TailscaleIPs": ["100.88.12.42"],
+              "CurAddr": "192.168.1.50:41641",
+              "Relay": "sfo"
+            }
+          }
+        }
+        """.utf8)
+
+        // 1. Slow background fetcher (300ms) MUST NEVER block lookupHint on cold cache,
+        //    and burst lookups coalesce to a single background refresh.
+        let fetchCount = LockedCounter()
+        let cache = DroneTailscalePathProbe.StatusCache(ttl: 15) {
+            fetchCount.increment()
+            Thread.sleep(forTimeInterval: 0.25)
+            return statusJSON
+        }
+        let started = ContinuousClock.now
+        for _ in 0 ..< 10 {
+            #expect(cache.lookupHint(forRemoteIP: "100.88.12.42") == nil)
+        }
+        let coldElapsed = ContinuousClock.now - started
+        #expect(coldElapsed < .milliseconds(50))
+
+        // Wait for the coalesced background refresh to populate the cache.
+        let resolvedHint = try await waitFor(timeout: .seconds(2)) {
+            cache.lookupHint(forRemoteIP: "100.88.12.42")
+        }
+        #expect(resolvedHint.kind == .direct)
+        #expect(resolvedHint.matchedPeerIP)
+        #expect(fetchCount.value == 1)
+
+        // Subsequent warm reads return immediately without spawning another refresh.
+        let warmStart = ContinuousClock.now
+        let warmHint = try #require(cache.lookupHint(forRemoteIP: "100.88.12.42"))
+        #expect(ContinuousClock.now - warmStart < .milliseconds(20))
+        #expect(warmHint.kind == .direct)
+        #expect(fetchCount.value == 1)
+
+        // Shared probe API also returns non-blockingly (zero handshake stall).
+        let sharedStart = ContinuousClock.now
+        _ = DroneTailscalePathProbe.lookupHint(forRemoteIP: "100.88.12.42")
+        #expect(ContinuousClock.now - sharedStart < .milliseconds(50))
+
+        // 2. LocalAPI Unix socket query parses plain & chunked HTTP/1.1 200 responses and rejects non-200 / oversized.
+        let plainResponse = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".utf8) + statusJSON
+        let plainDecoded = try #require(DroneTailscalePathProbe.decodeLocalAPIHTTPResponse(plainResponse))
+        #expect(DroneTailscalePathProbe.parseStatusJSON(plainDecoded, matchingRemoteIP: "100.88.12.42")?.kind == .direct)
+
+        let chunk1 = statusJSON.prefix(32)
+        let chunk2 = statusJSON.dropFirst(32)
+        let chunkedBody = Data("\(String(chunk1.count, radix: 16))\r\n".utf8) + chunk1 + Data("\r\n".utf8)
+            + Data("\(String(chunk2.count, radix: 16))\r\n".utf8) + chunk2 + Data("\r\n0\r\n\r\n".utf8)
+        let chunkedResponse = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8) + chunkedBody
+        let chunkedDecoded = try #require(DroneTailscalePathProbe.decodeLocalAPIHTTPResponse(chunkedResponse))
+        #expect(DroneTailscalePathProbe.parseStatusJSON(chunkedDecoded, matchingRemoteIP: "100.88.12.42")?.kind == .direct)
+
+        #expect(DroneTailscalePathProbe.decodeLocalAPIHTTPResponse(Data("HTTP/1.1 401 Unauthorized\r\n\r\n{}".utf8)) == nil)
+        let oversized = Data("HTTP/1.1 200 OK\r\n\r\n".utf8) + Data(repeating: 0x20, count: DroneTailscalePathProbe.maxStatusBytes + 1)
+        #expect(DroneTailscalePathProbe.decodeLocalAPIHTTPResponse(oversized) == nil)
+
+        // End-to-end AF_UNIX LocalAPI socket server test.
+        let sockPath = "/tmp/blau-ts-localapi-\(UUID().uuidString.prefix(8)).sock"
+        defer { _ = Darwin.unlink(sockPath) }
+        let serverFD = try startSingleShotUnixSocketServer(path: sockPath, response: plainResponse)
+        defer { _ = Darwin.close(serverFD) }
+        let socketData = try #require(DroneTailscalePathProbe.fetchStatusFromLocalAPISocket(path: sockPath, timeoutMilliseconds: 500))
+        let socketHint = try #require(DroneTailscalePathProbe.parseStatusJSON(socketData, matchingRemoteIP: "100.88.12.42"))
+        #expect(socketHint.kind == .direct)
+        #expect(socketHint.matchedPeerIP)
+    }
+
+    private func startSingleShotUnixSocketServer(path: String, response: Data) throws -> Int32 {
+        _ = Darwin.unlink(path)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { dest in
+            for (i, byte) in bytes.enumerated() { dest[i] = byte }
+            dest[bytes.count] = 0
+        }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        try #require(bound == 0)
+        try #require(Darwin.listen(fd, 4) == 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let client = Darwin.accept(fd, nil, nil)
+            guard client >= 0 else { return }
+            defer { _ = Darwin.close(client) }
+            var reqBuf = [UInt8](repeating: 0, count: 512)
+            _ = Darwin.read(client, &reqBuf, reqBuf.count)
+            _ = response.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.write(client, base, raw.count)
+            }
+        }
+        return fd
+    }
+
     private func allocateClosedLoopbackPort() throws -> UInt16 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         try #require(fd >= 0)
@@ -395,6 +506,13 @@ struct DroneTransportResilienceTests {
         }
         throw DroneWorkerError.processTimedOut
     }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
 }
 
 private final class ResilienceMemoryStorage: PairingSecretStoring, @unchecked Sendable {

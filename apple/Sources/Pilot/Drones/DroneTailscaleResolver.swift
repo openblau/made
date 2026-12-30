@@ -387,6 +387,71 @@ actor DroneTailscaleResolver {
         (try? classify(host: host)) == .magicDNS
     }
 
+    static let maxLearnedDirectEndpoints = DroneRecord.maxEndpoints
+
+    /// Parses, validates, deduplicates, and orders learned direct endpoint hints
+    /// (LAN routes before Tailscale/WAN routes), rejecting malformed, disallowed,
+    /// link-local, and (by default) loopback targets.
+    nonisolated static func validateLearnedDirectEndpoints(
+        _ rawAddresses: [String],
+        defaultPort: UInt16 = DroneTailscaleResolver.defaultPort,
+        tailnetDomain: String? = nil,
+        allowLoopback: Bool = false
+    ) -> [DroneResolvedEndpoint] {
+        var lanPreferred: [DroneResolvedEndpoint] = []
+        var other: [DroneResolvedEndpoint] = []
+        var seen = Set<DroneResolvedEndpoint>()
+        for raw in rawAddresses.prefix(32) {
+            guard let resolved = try? resolve(
+                raw,
+                defaultPort: defaultPort,
+                tailnetDomain: tailnetDomain
+            ) else { continue }
+            if !allowLoopback, isLoopbackHost(resolved.host) { continue }
+            if isLinkLocalHost(resolved.host) { continue }
+            guard seen.insert(resolved).inserted else { continue }
+            if resolved.droneEndpoint.isLANPreferred {
+                lanPreferred.append(resolved)
+            } else {
+                other.append(resolved)
+            }
+        }
+        return Array((lanPreferred + other).prefix(maxLearnedDirectEndpoints))
+    }
+
+    private nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let lowered = host.lowercased()
+        if lowered == "localhost" { return true }
+        var v4 = in_addr()
+        if lowered.withCString({ Darwin.inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return (UInt32(bigEndian: v4.s_addr) & 0xFF00_0000) == 0x7F00_0000
+        }
+        var v6 = in6_addr()
+        if lowered.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            let isV6Loopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isMappedLoopback = bytes.prefix(10).allSatisfy { $0 == 0 }
+                && bytes[10] == 0xFF && bytes[11] == 0xFF
+                && bytes[12] == 127
+            return isV6Loopback || isMappedLoopback
+        }
+        return false
+    }
+
+    private nonisolated static func isLinkLocalHost(_ host: String) -> Bool {
+        var v4 = in_addr()
+        if host.withCString({ Darwin.inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return (UInt32(bigEndian: v4.s_addr) & 0xFFFF_0000) == 0xA9FE_0000
+        }
+        var v6 = in6_addr()
+        if host.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            return bytes.count == 16 && bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+        }
+        return false
+    }
+
     // MARK: - Private Parsing Helpers
 
     private struct SplitAddress {

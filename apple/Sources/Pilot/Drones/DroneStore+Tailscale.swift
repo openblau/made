@@ -44,4 +44,52 @@ extension DroneStore {
         }
         return nil
     }
+
+    /// Validates raw learned direct-endpoint hints (e.g. from peer discovery or `DroneHello`),
+    /// enforces device tailnet policy, ingests them into the pinned Drone supervisor (scheduling
+    /// make-before-break LAN promotion when currently connected over Tailscale), and persists
+    /// the bounded merged endpoint list.
+    @discardableResult
+    func learnDirectEndpoints(
+        _ rawAddresses: [String],
+        for droneID: UUID,
+        allowLoopback: Bool = false
+    ) -> [DroneEndpoint] {
+        let validated = DroneTailscaleResolver.validateLearnedDirectEndpoints(
+            rawAddresses,
+            tailnetDomain: tailnetDomain,
+            allowLoopback: allowLoopback
+        )
+        let tailnetOnly = DevicePolicy.load(.pilot).requirements.contains("require_tailnet_only")
+        let permitted = tailnetOnly ? validated.filter(\.addressKind.isTailscale) : validated
+        return learnDirectEndpoints(permitted.map(\.droneEndpoint), for: droneID, allowLoopback: allowLoopback)
+    }
+
+    @discardableResult
+    func learnDirectEndpoints(
+        _ endpoints: [DroneEndpoint],
+        for droneID: UUID,
+        allowLoopback: Bool = false
+    ) -> [DroneEndpoint] {
+        guard let record = records.first(where: { $0.id == droneID }),
+              let pinnedFingerprint = record.verifiedIdentityFingerprint,
+              let supervisor = supervisors[droneID]
+        else { return [] }
+        let tailnetOnly = DevicePolicy.load(.pilot).requirements.contains("require_tailnet_only")
+        let filtered = tailnetOnly ? endpoints.filter { DroneWorkerSupervisor.isTailscaleEndpoint($0) } : endpoints
+        let learned = supervisor.learnDirectEndpoints(
+            filtered,
+            for: pinnedFingerprint,
+            allowLoopback: allowLoopback
+        )
+        guard !learned.isEmpty else { return [] }
+        let updatedEndpoints = supervisor.currentEndpoints
+        if record.endpoints != updatedEndpoints {
+            try? mutateRegistry { records in
+                guard let index = records.firstIndex(where: { $0.id == droneID }) else { return }
+                records[index].endpoints = updatedEndpoints
+            }
+        }
+        return learned
+    }
 }
