@@ -91,6 +91,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Pilot/AgentChat/AgentToolVerb.swift"
   "$APPLE_ROOT/Sources/Pilot/AgentChat/AgentTranscript.swift"
   "$APPLE_ROOT/Sources/Pilot/AgentChat/AgentActivity.swift"
+  "$APPLE_ROOT/Sources/Pilot/AgentChat/AgentQuestions.swift"
   "$APPLE_ROOT/Sources/Pilot/AgentChat/ACPConnection.swift"
   "$APPLE_ROOT/Sources/Pilot/ColorChip.swift"
   "$APPLE_ROOT/Sources/Pilot/MarkdownImage.swift"
