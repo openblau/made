@@ -154,6 +154,10 @@ final class AgentModelPickerController: NSObject, NSPopoverDelegate {
             catalog.toggleFavorite(.init(agent: agent, modelID: modelID))
             refresh()
             return
+        case .moveFavorite(let agent, let modelID, let index):
+            catalog.moveFavorite(.init(agent: agent, modelID: modelID), to: index)
+            refresh()
+            return
         case .selectModel(let agent, let modelID):
             if modelID.isEmpty {
                 // A failed discovery's row retries it without switching providers.

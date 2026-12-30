@@ -151,7 +151,7 @@ struct AgentModelCatalog {
 
     // MARK: - Favorites
 
-    /// Favorites in the order they were added, at most 50.
+    /// Favorites in the user's order, at most 50. A new favorite goes last.
     func favorites() -> [Favorite] {
         guard let raw = defaults.array(forKey: Self.favoritesKey) else { return [] }
         let defaultsID = ObjectIdentifier(defaults)
@@ -203,6 +203,16 @@ struct AgentModelCatalog {
         let current = favorites()
         guard current.contains(favorite) else { return }
         save(current.filter { $0 != favorite })
+    }
+
+    /// Moves `favorite` to `index` in the list, clamped to its ends.
+    func moveFavorite(_ favorite: Favorite, to index: Int) {
+        var current = favorites()
+        guard let source = current.firstIndex(of: favorite) else { return }
+        let destination = min(max(index, 0), current.count - 1)
+        guard destination != source else { return }
+        current.insert(current.remove(at: source), at: destination)
+        save(current)
     }
 
     /// Adds or removes `favorite`; returns whether it is a favorite afterwards.

@@ -556,6 +556,8 @@ glass dot marks the current model and reasoning level.
 - Search by name or ID, ignoring case and diacritics. The list shows the first
   four models and keeps the current selection visible. **Show more** reveals
   the remaining models. Hover over a row or open its context menu to star it.
+- Drag a row under Favorites to reorder it. Esc during the drag puts it back.
+  VoiceOver offers Move Up and Move Down. Search results do not reorder.
 - Click a grid cell to select a model and reasoning level together. Models
   without a `thought_level` option have a Default column.
 - The running agent's tab shows speed and session mode controls in the footer
@@ -625,7 +627,8 @@ advertised; Pilot does not maintain a hard-coded catalog or modify
 authentication to select a model, and the agent may still refuse a cached
 model. Favorites live under `agentChat.favoriteModels` as an ordered list of
 `{agent, model}` (at most 50) and show with each agent's cached name, falling
-back to the sanitized model ID.
+back to the sanitized model ID. The order is the user's; a new favorite goes
+last.
 
 **Conversation menu.** New Conversation, Restart Agent, and the disabled
 context item (`agent-chat.context`) live in the borderless ⋯ button
