@@ -6,6 +6,26 @@ import Foundation
 enum PacketFixtures {
     static let fixedDate: Double = 1_765_000_000
 
+    static func deterministicText(bytes target: Int) -> Data {
+        let line = "2026-12-29T12:00:00Z [worker] Compiling module DroneSecureChannel.swift (142 warnings, 0 errors) -> ok\n"
+        var out = Data()
+        out.reserveCapacity(target + line.utf8.count)
+        while out.count < target {
+            out.append(contentsOf: line.utf8)
+        }
+        return Data(out.prefix(target))
+    }
+
+    static func deterministicUTF8Text(bytes target: Int) -> Data {
+        let line = "2026-12-29 ✓ ─── │ Compiling module DroneSecureChannel.swift 🚀 status: café naïve — ok\n"
+        var out = Data()
+        out.reserveCapacity(target + line.utf8.count)
+        while out.count < target {
+            out.append(contentsOf: line.utf8)
+        }
+        return Data(out.prefix(target))
+    }
+
     static func sampleActionsSnapshot(runCount: Int) -> ActionsDashboardSnapshot {
         let runs = (0..<runCount).map { index in
             ActionsDashboardRun(
@@ -268,6 +288,8 @@ enum PacketBenchmarks {
         try measureFrameLinkPackets(into: recorder)
         try measurePeerSyncPackets(into: recorder)
         try measureDronePackets(into: recorder)
+        try measureNegotiatedDronePackets(into: recorder)
+        try measureSession30MinBudgets(into: recorder)
         try measureWingmanPacket(into: recorder)
         try measureActivityKitPayloads(into: recorder)
     }
@@ -461,6 +483,51 @@ enum PacketBenchmarks {
             measureZlib: true
         )
 
+        let stateLogID = UUID()
+        let heavyBase = CopilotSync.State(
+            workspaces: heavyState.workspaces,
+            sidebar: heavyState.sidebar,
+            jobs: heavyState.jobs,
+            cockpitWorkspaceID: heavyState.cockpitWorkspaceID,
+            revision: 1,
+            stateLogID: stateLogID
+        )
+        var updatedJobs = heavyState.jobs
+        let firstJob = updatedJobs[0]
+        updatedJobs[0] = CopilotSync.Job(
+            paneID: firstJob.paneID,
+            workspaceID: firstJob.workspaceID,
+            title: firstJob.title,
+            agentName: firstJob.agentName,
+            state: .completed,
+            blocker: nil,
+            since: PacketFixtures.fixedDate
+        )
+        let heavyNext = CopilotSync.State(
+            workspaces: heavyState.workspaces,
+            sidebar: heavyState.sidebar,
+            jobs: updatedJobs,
+            cockpitWorkspaceID: heavyState.cockpitWorkspaceID,
+            revision: 2,
+            stateLogID: stateLogID
+        )
+        let singleJobDelta = CopilotSync.State.makeDelta(
+            from: heavyBase,
+            to: heavyNext,
+            baseRevision: 1,
+            nextRevision: 2,
+            stateLogID: stateLogID
+        )
+        precondition(heavyBase.applying(singleJobDelta) == heavyNext, "CopilotSync single-job delta round-trip mismatch")
+        let singleJobDeltaEncoded = CopilotSync.encode(singleJobDelta)!
+        recordFramePacket(
+            "packets.framelink.copilot_state_delta_single_job",
+            description: "FrameLink Copilot StateDelta for 1 job change on 128-workspace state",
+            rawPayloadBytes: singleJobDeltaEncoded.count,
+            packet: .kneeboardState(singleJobDelta),
+            measureZlib: true
+        )
+
         let typicalInspector = PacketFixtures.sampleCopilotInspector(rowsPerList: 20)
         let typicalInspectorEncoded = CopilotSync.encode(typicalInspector)!
         recordFramePacket(
@@ -519,14 +586,14 @@ enum PacketBenchmarks {
         let encoder = JSONEncoder()
 
         let moveMsg = SyncMessage.mouseMove(MouseMove(dx: 12.5, dy: -8.25))
-        let moveJSON = try encoder.encode(moveMsg)
-        let moveWire = sender.sealMessage(moveJSON)!
+        let moveSerialized = try moveMsg.encodeWire(using: encoder)
+        let moveWire = sender.sealMessage(moveSerialized)!
         recorder.recordWirePacket(
             "packets.peersync.mouse_move",
             category: "PeerSync Wire Size",
-            description: "Trackpad MouseMove JSON double-wrapped in PeerSync base64+HMAC envelope",
+            description: "Trackpad MouseMove compact binary (0x01) in PeerSync v2 binary+HMAC envelope",
             payloadBytes: 8,
-            serializedBytes: moveJSON.count,
+            serializedBytes: moveSerialized.count,
             wireBytes: moveWire.count,
             extra: [
                 "bandwidth_125hz_kbps": .double(roundMetric(Double(moveWire.count) * 125.0 / 1_024.0)),
@@ -545,6 +612,42 @@ enum PacketBenchmarks {
                 "bytes_per_event": .int(moveWire.count),
                 "events_per_sec": .int(125),
             ]
+        )
+
+        let scrollMsg = SyncMessage.mouseScroll(MouseScroll(dx: 0, dy: -24.5))
+        let scrollSerialized = try scrollMsg.encodeWire(using: encoder)
+        let scrollWire = sender.sealMessage(scrollSerialized)!
+        recorder.recordWirePacket(
+            "packets.peersync.mouse_scroll",
+            category: "PeerSync Wire Size",
+            description: "Trackpad MouseScroll compact binary (0x02) in PeerSync v2 binary+HMAC envelope",
+            payloadBytes: 8,
+            serializedBytes: scrollSerialized.count,
+            wireBytes: scrollWire.count
+        )
+
+        let clickMsg = SyncMessage.mouseClick(MouseClick(button: 0))
+        let clickSerialized = try clickMsg.encodeWire(using: encoder)
+        let clickWire = sender.sealMessage(clickSerialized)!
+        recorder.recordWirePacket(
+            "packets.peersync.mouse_click",
+            category: "PeerSync Wire Size",
+            description: "Trackpad MouseClick compact binary (0x03) in PeerSync v2 binary+HMAC envelope",
+            payloadBytes: 1,
+            serializedBytes: clickSerialized.count,
+            wireBytes: clickWire.count
+        )
+
+        let enterMsg = SyncMessage.terminalInput(.enter)
+        let enterSerialized = try enterMsg.encodeWire(using: encoder)
+        let enterWire = sender.sealMessage(enterSerialized)!
+        recorder.recordWirePacket(
+            "packets.peersync.terminal_input",
+            category: "PeerSync Wire Size",
+            description: "TerminalInput(.enter) compact binary (0x04) in PeerSync v2 binary+HMAC envelope",
+            payloadBytes: 1,
+            serializedBytes: enterSerialized.count,
+            wireBytes: enterWire.count
         )
 
         let speechMsg = SyncMessage.transcribedSpeech(TranscribedSpeech(
@@ -652,8 +755,8 @@ enum PacketBenchmarks {
             let wireBytes = sealed.count + DroneWire.headerSize
             recorder.recordWirePacket(
                 "packets.drone.pty_output_\(label)",
-                category: "Drone Wire Size",
-                description: "Drone PTY output (\(label) raw binary -> base64 JSON -> AEAD + 4B TCP)",
+                category: "Drone Wire Size (Legacy JSON)",
+                description: "Legacy JSON/non-negotiated Drone PTY output (\(label) raw binary -> base64 JSON -> AEAD + 4B TCP)",
                 payloadBytes: byteCount,
                 serializedBytes: jsonBytes.count,
                 wireBytes: wireBytes,
@@ -667,7 +770,7 @@ enum PacketBenchmarks {
                     direction: .lowerIsBetter,
                     suite: "packets",
                     category: "Bandwidth Budgets",
-                    description: "Drone wire bandwidth for 100 x 64 KiB/s PTY stream (vs 52.43 Mbps raw)",
+                    description: "Legacy JSON/non-negotiated Drone wire bandwidth for 100 x 64 KiB/s PTY stream (vs 52.43 Mbps raw)",
                     details: [
                         "wire_bytes_per_chunk": .int(wireBytes),
                         "raw_bytes_per_chunk": .int(byteCount),
@@ -700,8 +803,8 @@ enum PacketBenchmarks {
         let readSealed = try channel.seal(readEnv)
         recorder.recordWirePacket(
             "packets.drone.tool_read_512kb",
-            category: "Drone Wire Size",
-            description: "Drone 512 KiB toolReadResult (base64 JSON + AEAD + 4B TCP)",
+            category: "Drone Wire Size (Legacy JSON)",
+            description: "Legacy JSON/non-negotiated Drone 512 KiB toolReadResult (base64 JSON + AEAD + 4B TCP)",
             payloadBytes: readPayload.count,
             serializedBytes: readJSON.count,
             wireBytes: readSealed.count + DroneWire.headerSize,
@@ -725,8 +828,8 @@ enum PacketBenchmarks {
         let editSealed = try channel.seal(editEnv)
         recorder.recordWirePacket(
             "packets.drone.tool_edit_512kb",
-            category: "Drone Wire Size",
-            description: "Drone 256 KiB x 2 toolEdit request (base64 JSON + AEAD + 4B TCP)",
+            category: "Drone Wire Size (Legacy JSON)",
+            description: "Legacy JSON/non-negotiated Drone 256 KiB x 2 toolEdit request (base64 JSON + AEAD + 4B TCP)",
             payloadBytes: editChunk.count * 2,
             serializedBytes: editJSON.count,
             wireBytes: editSealed.count + DroneWire.headerSize,
@@ -1008,6 +1111,514 @@ enum PacketBenchmarks {
             "packets.activitykit.copilot_worst_utf8",
             description: "Copilot Live Activity JSON size (512-char 4-byte UTF-8 title mirrored in sessionName & title — tests uncapped 4,096 B overflow)",
             bytes: copilotWorstUTF8.count
+        )
+    }
+}
+
+// MARK: - Negotiated Modern Drone Wire Suite & 30-Minute Bidirectional Session Budgets
+
+private extension PacketBenchmarks {
+    static func makeNegotiatedDroneChannels() throws -> (
+        controller: DroneSecureChannel,
+        worker: DroneSecureChannel,
+        handshakeTxWireBytes: Int,
+        handshakeRxWireBytes: Int
+    ) {
+        let controllerKey = Curve25519.KeyAgreement.PrivateKey()
+        let workerKey = Curve25519.KeyAgreement.PrivateKey()
+        let fullHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+        let started = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: fullHello
+        )
+        let accepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: started.message,
+            hello: fullHello
+        )
+        let (controllerChannel, peerHello) = try started.pending.receive(accepted.response)
+        let caps = Set(peerHello.capabilities)
+        precondition(caps.contains("binary.v1"), "Expected negotiated binary.v1 capability")
+        precondition(caps.contains("binary.v2"), "Expected negotiated binary.v2 capability")
+        precondition(caps.contains(DroneProtocol.terminalCompressionCapability), "Expected negotiated terminal.compress.v1")
+        precondition(caps.contains(DroneProtocol.transferV2Capability), "Expected negotiated transfer.v2")
+        precondition(caps.contains(DroneProtocol.muxCapability), "Expected negotiated mux.v1")
+        precondition(caps.contains(DroneProtocol.rekeyCapability), "Expected negotiated rekey.v1")
+        return (
+            controller: controllerChannel,
+            worker: accepted.channel,
+            handshakeTxWireBytes: started.message.count + DroneWire.headerSize,
+            handshakeRxWireBytes: accepted.response.count + DroneWire.headerSize
+        )
+    }
+
+    static func measureNegotiatedDronePackets(into recorder: MetricRecorder) throws {
+        var (controller, worker, _, _) = try makeNegotiatedDroneChannels()
+        let sessionID = DroneSessionID()
+        let transferID = UUID()
+
+        func recordNegotiated(
+            _ key: String,
+            description: String,
+            payloadBytes: Int,
+            envelope: DroneEnvelope,
+            sender: inout DroneSecureChannel,
+            receiver: inout DroneSecureChannel,
+            extra: [String: AnyJSONValue] = [:]
+        ) throws -> Int {
+            let serialized = try DroneProtocolCodec.encodeNegotiated(
+                envelope,
+                allowBinary: true,
+                allowControl: true,
+                compressTerminal: true,
+                allowTransferReadBinary: true
+            )
+            let sealed = try sender.seal(envelope)
+            let decoded = try receiver.open(sealed)
+            precondition(decoded == envelope, "Negotiated Drone envelope round-trip mismatch for \(key)")
+            let wireBytes = sealed.count + DroneWire.headerSize
+            recorder.recordWirePacket(
+                key,
+                category: "Drone Wire Size (Negotiated Modern)",
+                description: description,
+                payloadBytes: payloadBytes,
+                serializedBytes: serialized.count,
+                wireBytes: wireBytes,
+                extra: extra
+            )
+            return wireBytes
+        }
+
+        for (label, byteCount) in [("64b", 64), ("4kb", 4_096), ("64kb", 65_536)] {
+            let textChunk = PacketFixtures.deterministicText(bytes: byteCount)
+            let env = DroneEnvelope(
+                kind: .output,
+                sessionID: sessionID,
+                body: .output(DroneOutputBody(sequence: 1, offset: 0, data: textChunk, isFinal: false))
+            )
+            let wireBytes = try recordNegotiated(
+                "packets.drone.negotiated.pty_output_\(label)_text",
+                description: "Negotiated Drone PTY output (\(label) text, binary.v1 + LZ4 + AEAD + 4B TCP)",
+                payloadBytes: byteCount,
+                envelope: env,
+                sender: &worker,
+                receiver: &controller
+            )
+            if byteCount == 65_536 {
+                recorder.record(
+                    "packets.bandwidth.drone_negotiated_pty_100chunks_text_mbps",
+                    value: Double(wireBytes) * 100.0 * 8.0 / 1_000_000.0,
+                    unit: "Mbps",
+                    direction: .lowerIsBetter,
+                    suite: "packets",
+                    category: "Bandwidth Budgets",
+                    description: "Negotiated Drone wire bandwidth for 100 x 64 KiB/s text PTY stream (binary.v1 + LZ4)",
+                    details: [
+                        "wire_bytes_per_chunk": .int(wireBytes),
+                        "raw_bytes_per_chunk": .int(byteCount),
+                        "compression_ratio": .double(roundMetric(Double(byteCount) / Double(max(1, wireBytes)))),
+                    ]
+                )
+            }
+        }
+
+        let random64k = deterministicBytes(count: 65_536, seed: 0xABCD_1234)
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.pty_output_64kb_random",
+            description: "Negotiated Drone PTY output (64 KiB incompressible random, binary.v1 raw bypass)",
+            payloadBytes: random64k.count,
+            envelope: DroneEnvelope(
+                kind: .output,
+                sessionID: sessionID,
+                body: .output(DroneOutputBody(sequence: 2, offset: 65_536, data: random64k, isFinal: false))
+            ),
+            sender: &worker,
+            receiver: &controller
+        )
+
+        let text64k = PacketFixtures.deterministicText(bytes: 65_536)
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.exec_output_64kb_text",
+            description: "Negotiated Drone warm .execOutput (64 KiB text, binary.v1 + LZ4 compression)",
+            payloadBytes: text64k.count,
+            envelope: DroneEnvelope(
+                kind: .execOutput,
+                sessionID: sessionID,
+                body: .exec(.output(DroneExecOutputBody(sequence: 1, stream: .stdout, data: text64k)))
+            ),
+            sender: &worker,
+            receiver: &controller
+        )
+
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.exec_output_64kb_random",
+            description: "Negotiated Drone warm .execOutput (64 KiB incompressible random, binary.v1)",
+            payloadBytes: random64k.count,
+            envelope: DroneEnvelope(
+                kind: .execOutput,
+                sessionID: sessionID,
+                body: .exec(.output(DroneExecOutputBody(sequence: 2, stream: .stdout, data: random64k)))
+            ),
+            sender: &worker,
+            receiver: &controller
+        )
+
+        let text256k = PacketFixtures.deterministicText(bytes: 262_144)
+        let random256k = deterministicBytes(count: 262_144, seed: 0x9876_5432)
+        let readTextEnv = DroneEnvelope(
+            kind: .transferAck,
+            requestID: UUID(),
+            body: .transfer(.readData(offset: 0, data: text256k, eof: false))
+        )
+        let legacyReadTextJSON = try DroneProtocolCodec.encode(readTextEnv)
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.transfer_read_256kb_text",
+            description: "Negotiated Drone transfer.v2 .readData (256 KiB text, binary + LZFSE vs legacy JSON+Base64)",
+            payloadBytes: text256k.count,
+            envelope: readTextEnv,
+            sender: &worker,
+            receiver: &controller,
+            extra: ["legacy_json_bytes": .int(legacyReadTextJSON.count)]
+        )
+
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.transfer_read_256kb_random",
+            description: "Negotiated Drone transfer.v2 .readData (256 KiB random, binary raw bypass)",
+            payloadBytes: random256k.count,
+            envelope: DroneEnvelope(
+                kind: .transferAck,
+                requestID: UUID(),
+                body: .transfer(.readData(offset: 262_144, data: random256k, eof: false))
+            ),
+            sender: &worker,
+            receiver: &controller
+        )
+
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.transfer_chunk_256kb_text",
+            description: "Negotiated Drone .transferChunk upload (256 KiB text, binary.v1 + LZFSE)",
+            payloadBytes: text256k.count,
+            envelope: DroneEnvelope(
+                kind: .transferChunk,
+                requestID: UUID(),
+                body: .transfer(.chunk(id: transferID, offset: 0, data: text256k))
+            ),
+            sender: &controller,
+            receiver: &worker
+        )
+
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.transfer_chunk_256kb_random",
+            description: "Negotiated Drone .transferChunk upload (256 KiB random, binary.v1 raw bypass)",
+            payloadBytes: random256k.count,
+            envelope: DroneEnvelope(
+                kind: .transferChunk,
+                requestID: UUID(),
+                body: .transfer(.chunk(id: transferID, offset: 262_144, data: random256k))
+            ),
+            sender: &controller,
+            receiver: &worker
+        )
+
+        let resizeEnv = DroneEnvelope(
+            kind: .resize,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .resize(DroneResizeBody(columns: 160, rows: 48, pixelWidth: 1_920, pixelHeight: 1_080))
+        )
+        let legacyResizeJSON = try DroneProtocolCodec.encode(resizeEnv)
+        _ = try recordNegotiated(
+            "packets.drone.negotiated.resize_with_pixels",
+            description: "Negotiated Drone binary.v2 .resize carrying pixelWidth/pixelHeight",
+            payloadBytes: 8,
+            envelope: resizeEnv,
+            sender: &controller,
+            receiver: &worker,
+            extra: ["legacy_json_bytes": .int(legacyResizeJSON.count)]
+        )
+    }
+
+    static func measureSession30MinBudgets(into recorder: MetricRecorder) throws {
+        try measureDroneCodingSession30Min(into: recorder)
+        try measureCopilotNativeSession30Min(into: recorder)
+        try measureWalkieSession30Min(into: recorder)
+    }
+
+    static func measureDroneCodingSession30Min(into recorder: MetricRecorder) throws {
+        var (controller, worker, hsTx, hsRx) = try makeNegotiatedDroneChannels()
+        let sessionID = DroneSessionID()
+        let transferID = UUID()
+
+        // Legacy channel for exact side-by-side 30-min savings calculation
+        let legacyCKey = Curve25519.KeyAgreement.PrivateKey()
+        let legacyWKey = Curve25519.KeyAgreement.PrivateKey()
+        let legacyStart = try DroneHandshake.start(localKey: legacyCKey, pinnedWorkerKey: legacyWKey.publicKey)
+        let legacyAccept = try DroneHandshake.accept(
+            localKey: legacyWKey,
+            pinnedControllerKey: legacyCKey.publicKey,
+            message: legacyStart.message
+        )
+        var (legacyCtrl, _) = try legacyStart.pending.receive(legacyAccept.response)
+        var legacyWork = legacyAccept.channel
+
+        func wire(_ env: DroneEnvelope, on ch: inout DroneSecureChannel) throws -> Int {
+            try ch.seal(env).count + DroneWire.headerSize
+        }
+
+        let inputEnv = DroneEnvelope(kind: .input, requestID: UUID(), sessionID: sessionID, body: .input(DroneInputBody(data: Data("a".utf8))))
+        let ackEnv = DroneEnvelope(kind: .ack, requestID: UUID(), sessionID: sessionID, body: .empty)
+        let resizeEnv = DroneEnvelope(
+            kind: .resize,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .resize(DroneResizeBody(columns: 160, rows: 48, pixelWidth: 1_920, pixelHeight: 1_080))
+        )
+        let pty4kEnv = DroneEnvelope(
+            kind: .output,
+            sessionID: sessionID,
+            body: .output(DroneOutputBody(sequence: 1, offset: 0, data: PacketFixtures.deterministicText(bytes: 4_096), isFinal: false))
+        )
+        let execInEnv = DroneEnvelope(
+            kind: .execInput,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .exec(.input(DroneExecInputBody(data: Data("swift test\n".utf8), offset: nil, isFinal: false)))
+        )
+        let execOutEnv = DroneEnvelope(
+            kind: .execOutput,
+            sessionID: sessionID,
+            body: .exec(.output(DroneExecOutputBody(sequence: 1, stream: .stdout, data: PacketFixtures.deterministicText(bytes: 65_536))))
+        )
+        let readReqEnv = DroneEnvelope(
+            kind: .transferOpen,
+            requestID: UUID(),
+            body: .transfer(.read(workspace: nil, relativePath: "Sources/Shared/DroneProtocol.swift", offset: 0, maxBytes: 262_144))
+        )
+        let readDataEnv = DroneEnvelope(
+            kind: .transferAck,
+            requestID: UUID(),
+            body: .transfer(.readData(offset: 0, data: PacketFixtures.deterministicText(bytes: 262_144), eof: true))
+        )
+        let uploadChunkEnv = DroneEnvelope(
+            kind: .transferChunk,
+            requestID: UUID(),
+            body: .transfer(.chunk(id: transferID, offset: 0, data: PacketFixtures.deterministicText(bytes: 262_144)))
+        )
+        let uploadAckEnv = DroneEnvelope(
+            kind: .transferAck,
+            requestID: UUID(),
+            body: .transfer(.ack(id: transferID, offset: 262_144, path: nil))
+        )
+        let windowUpdateEnv = DroneEnvelope(kind: .windowUpdate, requestID: sessionID.rawValue, body: .windowUpdate(524_288))
+        let heartbeatEnv = DroneEnvelope(kind: .heartbeat, requestID: UUID(), body: .empty)
+
+        // Realistic 30-min active coding weights
+        let keystrokeCount = 1_800
+        let resizeCount = 12
+        let ptyChunkCount = 600
+        let execCmdCount = 30
+        let fileReadCount = 20
+        let fileUploadCount = 10
+        let coalescedWindowUpdates = 20
+        let heartbeatCount = 180
+
+        let txBytes = hsTx
+            + keystrokeCount * (try wire(inputEnv, on: &controller))
+            + resizeCount * (try wire(resizeEnv, on: &controller))
+            + execCmdCount * (try wire(execInEnv, on: &controller))
+            + fileReadCount * (try wire(readReqEnv, on: &controller))
+            + fileUploadCount * (try wire(uploadChunkEnv, on: &controller))
+            + coalescedWindowUpdates * (try wire(windowUpdateEnv, on: &controller))
+            + heartbeatCount * (try wire(heartbeatEnv, on: &controller))
+
+        let rxBytes = hsRx
+            + (keystrokeCount + resizeCount) * (try wire(ackEnv, on: &worker))
+            + ptyChunkCount * (try wire(pty4kEnv, on: &worker))
+            + execCmdCount * (try wire(execOutEnv, on: &worker))
+            + fileReadCount * (try wire(readDataEnv, on: &worker))
+            + fileUploadCount * (try wire(uploadAckEnv, on: &worker))
+            + heartbeatCount * (try wire(heartbeatEnv, on: &worker))
+
+        let totalBytes = txBytes + rxBytes
+        let totalKB = Double(totalBytes) / 1_024.0
+
+        let legacyTotalBytes = (legacyStart.message.count + legacyAccept.response.count + 2 * DroneWire.headerSize)
+            + keystrokeCount * (try wire(inputEnv, on: &legacyCtrl) + wire(ackEnv, on: &legacyWork))
+            + resizeCount * (try wire(resizeEnv, on: &legacyCtrl) + wire(ackEnv, on: &legacyWork))
+            + ptyChunkCount * (try wire(pty4kEnv, on: &legacyWork) + wire(windowUpdateEnv, on: &legacyCtrl))
+            + execCmdCount * (try wire(execInEnv, on: &legacyCtrl) + wire(execOutEnv, on: &legacyWork))
+            + fileReadCount * (try wire(readReqEnv, on: &legacyCtrl) + wire(readDataEnv, on: &legacyWork))
+            + fileUploadCount * (try wire(uploadChunkEnv, on: &legacyCtrl) + wire(uploadAckEnv, on: &legacyWork))
+            + heartbeatCount * (try wire(heartbeatEnv, on: &legacyCtrl) + wire(heartbeatEnv, on: &legacyWork))
+        let legacyKB = Double(legacyTotalBytes) / 1_024.0
+        let savingsPct = legacyTotalBytes > 0 ? (1.0 - Double(totalBytes) / Double(legacyTotalBytes)) * 100.0 : 0
+
+        recorder.record(
+            "packets.session_30m.drone_coding_kb",
+            value: totalKB,
+            unit: "KB",
+            direction: .lowerIsBetter,
+            suite: "packets",
+            category: "30-Min Bidirectional Wire Budgets",
+            description: "Weighted 30-min bidirectional Drone coding session (RX+TX: 1800 keys, 600x4K PTY, 30x64K exec, 20 reads, 10 uploads, 180 heartbeats)",
+            details: [
+                "rx_wire_bytes": .int(rxBytes),
+                "tx_wire_bytes": .int(txBytes),
+                "total_wire_bytes": .int(totalBytes),
+                "legacy_total_kb": .double(roundMetric(legacyKB)),
+                "savings_pct": .double(roundMetric(savingsPct)),
+            ]
+        )
+    }
+
+    static func measureCopilotNativeSession30Min(into recorder: MetricRecorder) throws {
+        var (pilotToCopilot, copilotToPilot) = makeAuthenticatedFrameSessions()
+
+        func frameWire(_ packet: FrameProtocol.Packet, on session: inout FrameLinkSecureSession) -> Int {
+            let encoded = FrameProtocol.encode(packet)
+            let sealed = session.seal(encoded)!
+            return FrameLink.frame(sealed).count
+        }
+
+        let stateLogID = UUID()
+        let baseRaw = PacketFixtures.sampleCopilotState(workspaceCount: 7, panesPerWorkspace: 3, jobCount: 8)
+        let baseState = CopilotSync.State(
+            workspaces: baseRaw.workspaces,
+            sidebar: baseRaw.sidebar,
+            jobs: baseRaw.jobs,
+            cockpitWorkspaceID: baseRaw.cockpitWorkspaceID,
+            revision: 1,
+            stateLogID: stateLogID
+        )
+        var nextJobs = baseRaw.jobs
+        nextJobs[0] = CopilotSync.Job(
+            paneID: nextJobs[0].paneID,
+            workspaceID: nextJobs[0].workspaceID,
+            title: nextJobs[0].title,
+            agentName: nextJobs[0].agentName,
+            state: .completed,
+            blocker: nil,
+            since: PacketFixtures.fixedDate
+        )
+        let nextState = CopilotSync.State(
+            workspaces: baseRaw.workspaces,
+            sidebar: baseRaw.sidebar,
+            jobs: nextJobs,
+            cockpitWorkspaceID: baseRaw.cockpitWorkspaceID,
+            revision: 2,
+            stateLogID: stateLogID
+        )
+        let deltaState = CopilotSync.State.makeDelta(
+            from: baseState,
+            to: nextState,
+            baseRevision: 1,
+            nextRevision: 2,
+            stateLogID: stateLogID
+        )
+
+        let fullInspector = PacketFixtures.sampleCopilotInspector(rowsPerList: 20)
+        let actionsOnlyInspector = CopilotSync.Inspector(
+            workspaceID: fullInspector.workspaceID,
+            repositoryName: fullInspector.repositoryName,
+            actions: fullInspector.actions,
+            sections: [.actions]
+        )
+        let dashboardActions = DashboardSnapshotEnvelope(actions: PacketFixtures.sampleActionsSnapshot(runCount: 20))
+        let oneStroke = AnnotationStroke(
+            color: AnnotationColor(red: 0.95, green: 0.25, blue: 0.20, alpha: 1.0),
+            width: 0.004,
+            points: (0..<20).map { AnnotationPoint(x: Double($0) / 20.0, y: 0.5) }
+        )
+
+        // RX (Pilot -> Copilot)
+        let rxBytes = 1 * frameWire(.kneeboardState(baseState), on: &pilotToCopilot)
+            + 180 * frameWire(.kneeboardState(deltaState), on: &pilotToCopilot)
+            + 30 * frameWire(.kneeboardInspector(actionsOnlyInspector), on: &pilotToCopilot)
+            + 30 * frameWire(.dashboard(dashboardActions), on: &pilotToCopilot)
+            + 26 * frameWire(.annotationAck(seq: 1), on: &pilotToCopilot)
+            + 360 * frameWire(.ping(42), on: &pilotToCopilot)
+
+        // TX (Copilot -> Pilot)
+        let txBytes = 60 * frameWire(.kneeboardCommand(.markJobSeen(paneID: nextJobs[0].paneID)), on: &copilotToPilot)
+            + 1 * frameWire(.annotation(seq: 1, message: PacketFixtures.sampleAnnotation(strokes: 10, pointsPerStroke: 20)), on: &copilotToPilot)
+            + 25 * frameWire(.annotation(seq: 2, message: .addStroke(oneStroke)), on: &copilotToPilot)
+            + 60 * frameWire(.linkFeedback(.init(lossPct: 0.0, rttMs: 3.5, queueDepth: 0)), on: &copilotToPilot)
+            + 360 * frameWire(.pong(42), on: &copilotToPilot)
+
+        let totalBytes = rxBytes + txBytes
+        recorder.record(
+            "packets.session_30m.copilot_native_kb",
+            value: Double(totalBytes) / 1_024.0,
+            unit: "KB",
+            direction: .lowerIsBetter,
+            suite: "packets",
+            category: "30-Min Bidirectional Wire Budgets",
+            description: "Weighted 30-min bidirectional native Copilot replica session (1 full state, 180 deltas, 30 section/dashboard updates, 60 cmds, 25 strokes, 360 pings)",
+            details: [
+                "rx_wire_bytes": .int(rxBytes),
+                "tx_wire_bytes": .int(txBytes),
+                "total_wire_bytes": .int(totalBytes),
+            ]
+        )
+    }
+
+    static func measureWalkieSession30Min(into recorder: MetricRecorder) throws {
+        var (walkieToPilot, pilotToWalkie) = makeAuthenticatedPeerSync()
+        let encoder = JSONEncoder()
+
+        func syncWire(_ msg: SyncMessage, on auth: inout PeerSyncAuthenticator) throws -> Int {
+            let encoded = try msg.encodeWire(using: encoder)
+            return auth.sealMessage(encoded)!.count
+        }
+
+        let wsID = UUID()
+        let recID = UUID()
+        let voiceStartBytes = try syncWire(.voiceRecord(VoiceRecordCommand(control: .start, workspaceID: wsID, recordingID: recID)), on: &walkieToPilot)
+        let voiceStopBytes = try syncWire(.voiceRecord(VoiceRecordCommand(control: .stop, workspaceID: wsID, recordingID: recID)), on: &walkieToPilot)
+        let speechBytes = try syncWire(.transcribedSpeech(TranscribedSpeech(
+            workspaceID: wsID,
+            text: "Run the full benchmark suite and report any performance regressions",
+            recordingID: recID
+        )), on: &walkieToPilot)
+        let execTranscriptBytes = try syncWire(.executeTranscript(ExecuteTranscript(recordingID: recID, workspaceID: wsID)), on: &walkieToPilot)
+
+        let pingWire = walkieToPilot.sealPing(1)!
+        guard case .pingResponse(let pongWire) = pilotToWalkie.open(pingWire) else {
+            fatalError("Expected PeerSync v2 pingResponse for 30-min session budget")
+        }
+
+        let wsStateBytes = try syncWire(
+            .workspaceState(PacketFixtures.sampleWorkspaceState(workspaceCount: 7, includeDashboards: true)),
+            on: &pilotToWalkie
+        )
+
+        // TX (Walkie -> Pilot): 3 min @ 125 Hz trackpad + 1 min @ 60 Hz scroll + clicks + 30 voice prompts + 180 pings
+        let txBytes = 22_500 * (try syncWire(.mouseMove(MouseMove(dx: 8.5, dy: -4.25)), on: &walkieToPilot))
+            + 3_600 * (try syncWire(.mouseScroll(MouseScroll(dx: 0, dy: -16.0)), on: &walkieToPilot))
+            + 300 * (try syncWire(.mouseClick(MouseClick(button: 0)), on: &walkieToPilot))
+            + 120 * (try syncWire(.terminalInput(.enter), on: &walkieToPilot))
+            + 30 * (voiceStartBytes + voiceStopBytes + speechBytes + execTranscriptBytes)
+            + 180 * pingWire.count
+
+        // RX (Pilot -> Walkie): 30 event-driven WorkspaceState updates + 180 pongs
+        let rxBytes = 30 * wsStateBytes + 180 * pongWire.count
+
+        let totalBytes = rxBytes + txBytes
+        recorder.record(
+            "packets.session_30m.walkie_voice_trackpad_kb",
+            value: Double(totalBytes) / 1_024.0,
+            unit: "KB",
+            direction: .lowerIsBetter,
+            suite: "packets",
+            category: "30-Min Bidirectional Wire Budgets",
+            description: "Weighted 30-min bidirectional Walkie voice + trackpad session (22.5k moves, 3.6k scrolls, 30 voice prompts, 30 dashboards, 180 pings)",
+            details: [
+                "rx_wire_bytes": .int(rxBytes),
+                "tx_wire_bytes": .int(txBytes),
+                "total_wire_bytes": .int(totalBytes),
+            ]
         )
     }
 }

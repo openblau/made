@@ -3,7 +3,7 @@
 # limits, protocol/crypto/codec throughput, and file loading/indexing/search.
 #
 # Usage:
-#   apple/bin/benchmark-core.sh [--typecheck] [--suite packets,protocols,files|all] [--output path.json]
+#   apple/bin/benchmark-core.sh [--typecheck] [--suite packets,protocols,files,transport|all] [--output path.json]
 set -euo pipefail
 
 APPLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,6 +60,9 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift"
+  "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift"
+  "$APPLE_ROOT/Sources/Shared/DroneLANConnectionState.swift"
+  "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift"
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift"
   "$APPLE_ROOT/Sources/Shared/DroneProcessSupport.swift"
   "$APPLE_ROOT/Sources/Shared/WingmanDeliveryState.swift"
@@ -102,6 +105,7 @@ SOURCES=(
   "$APPLE_ROOT/Tools/CoreBenchmark/PacketBenchmarks.swift"
   "$APPLE_ROOT/Tools/CoreBenchmark/ProtocolBenchmarks.swift"
   "$APPLE_ROOT/Tools/CoreBenchmark/FileBenchmarks.swift"
+  "$APPLE_ROOT/Tools/CoreBenchmark/TransportBenchmarks.swift"
   "$APPLE_ROOT/Tools/CoreBenchmark/main.swift"
 )
 
