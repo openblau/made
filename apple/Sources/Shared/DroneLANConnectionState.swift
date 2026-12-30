@@ -10,7 +10,7 @@ extension DroneLANTransport {
 
     static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
 
-    static let receiveBatchBytes = 262_144
+    static let receiveBatchBytes = 131_072
 
     func failureStageForCurrentPhase(_ state: ConnectionState, error: NWError) -> DroneConnectStage? {
         switch state.phase {
@@ -70,7 +70,7 @@ extension DroneLANTransport {
         var waitingSends: [DroneSendReservation] = []
         var queuedSendBytes = 0
         var inFlightBulkBytes = 0
-        var sendWindow = 1_024 * 1_024
+        var sendWindow = 512 * 1_024
         var drainRate: Double?
         var drainStarted: ContinuousClock.Instant?
         var pendingSeals = 0
@@ -498,8 +498,8 @@ extension DroneLANTransport.ConnectionState {
             let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
             let rate = Double(bytes) / max(0.0001, seconds)
             drainRate = drainRate.map { $0 * 0.8 + rate * 0.2 } ?? rate
-            let rtt = max(1, min(1_000, lastRTTMilliseconds ?? 5))
-            sendWindow = Int(max(524_288, min(8_388_608, (drainRate ?? rate) * rtt / 500)))
+            let rtt = max(0.5, min(1_000, lastRTTMilliseconds ?? 1))
+            sendWindow = Int(max(262_144, min(8_388_608, (drainRate ?? rate) * rtt / 1_000)))
         }
         drainStarted = inFlightBulkBytes > 0 ? .now : nil
     }

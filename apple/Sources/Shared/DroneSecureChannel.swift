@@ -354,19 +354,39 @@ struct DroneSecureChannel {
         self.usesMux = usesMux
     }
 
+    struct EncodingProfile: Sendable {
+        let usesBinaryFraming: Bool
+        let usesBinaryControl: Bool
+        let compressTerminal: Bool
+        let usesBinaryTransferRead: Bool
+
+        func encode(_ envelope: DroneEnvelope, coders: DroneProtocolCodec.LockedCoders) throws -> Data {
+            try DroneProtocolCodec.encodeNegotiated(
+                envelope,
+                allowBinary: usesBinaryFraming,
+                allowControl: usesBinaryControl,
+                compressTerminal: compressTerminal,
+                allowTransferReadBinary: usesBinaryTransferRead,
+                coders: coders
+            )
+        }
+    }
+
+    fileprivate var encodingProfile: EncodingProfile {
+        EncodingProfile(
+            usesBinaryFraming: usesBinaryFraming,
+            usesBinaryControl: usesBinaryControl,
+            compressTerminal: compressTerminal,
+            usesBinaryTransferRead: usesBinaryTransferRead
+        )
+    }
+
     mutating func seal(_ envelope: DroneEnvelope) throws -> Data {
         try sealPayload(encode(envelope))
     }
 
     fileprivate func encode(_ envelope: DroneEnvelope) throws -> Data {
-        try DroneProtocolCodec.encodeNegotiated(
-            envelope,
-            allowBinary: usesBinaryFraming,
-            allowControl: usesBinaryControl,
-            compressTerminal: compressTerminal,
-            allowTransferReadBinary: usesBinaryTransferRead,
-            coders: coders
-        )
+        try encodingProfile.encode(envelope, coders: coders)
     }
 
     private func prepareSendEpoch(for payloadCount: Int, now: ContinuousClock.Instant) throws -> (epoch: Epoch, changed: Bool, phase: PacketCodec.PhaseHeader?) {
@@ -483,12 +503,15 @@ final class DroneRecordProcessor: @unchecked Sendable {
 
     typealias BatchDelivery = @Sendable (Result<[SealedRecord], any Error>, @escaping @Sendable () -> Void) -> Void
 
-    static let maxInFlightBytes = 512 * 1_024
-    static let maxBurstBytes = 64 * 1_024
-    static let maxInFlightRecords = 64
-    static let maxBurstRecords = 16
+    static let maxInFlightBytes = 256 * 1_024
+    static let maxBurstBytes = 32 * 1_024
+    static let maxInFlightRecords = 32
+    static let maxBurstRecords = 8
 
     private var channel: DroneSecureChannel
+    private let bulkEncodingProfile: DroneSecureChannel.EncodingProfile
+    private let bulkCoders = DroneProtocolCodec.LockedCoders()
+    private let bulkEncodeQueue = DispatchQueue(label: "app.blau.drone.bulk-encode", qos: .utility)
     private let queue = DispatchQueue(label: "app.blau.drone.records", qos: .userInitiated)
     private let lifecycle: DispatchQueue
     private let deliverBatch: BatchDelivery
@@ -504,6 +527,7 @@ final class DroneRecordProcessor: @unchecked Sendable {
         deliverBatch: @escaping BatchDelivery = { _, done in done() }
     ) {
         self.channel = channel
+        self.bulkEncodingProfile = channel.encodingProfile
         self.lifecycle = lifecycle
         self.deliverBatch = deliverBatch
     }
@@ -516,6 +540,25 @@ final class DroneRecordProcessor: @unchecked Sendable {
     }
 
     func enqueue(_ envelope: DroneEnvelope, onComplete: (@Sendable () -> Void)? = nil) {
+        let shouldOffload = DroneMuxScheduler.priority(for: envelope) >= 3 || envelope.kind == .transferFinish
+        if shouldOffload {
+            bulkEncodeQueue.async {
+                do {
+                    let encoded = try self.bulkEncodingProfile.encode(envelope, coders: self.bulkCoders)
+                    self.queue.async {
+                        do {
+                            try self.scheduler.enqueue(envelope, bytes: encoded, onComplete: onComplete)
+                            self.sendNext()
+                        } catch {
+                            self.lifecycle.async { self.deliverBatch(.failure(error), {}) }
+                        }
+                    }
+                } catch {
+                    self.lifecycle.async { self.deliverBatch(.failure(error), {}) }
+                }
+            }
+            return
+        }
         queue.async {
             do {
                 try self.scheduler.enqueue(envelope, bytes: self.channel.encode(envelope), onComplete: onComplete)

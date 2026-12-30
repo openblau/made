@@ -1016,11 +1016,15 @@ extension DroneProtocolCodec {
 
     static func compressFileChunk(_ data: Data) -> Data? {
         guard (1024...256 * 1024).contains(data.count) else { return nil }
-        // Leave incompressible data raw, including when the length prefix would eat the savings.
+        // Leave incompressible data raw; for >= 16 KiB chunks, probe 4 KiB first (~35 us vs ~3.9 ms).
         return DroneTerminalCompression.lzfsePool.withSlot { slot in
             let maxEncoded = data.count - 5
             let length = data.withUnsafeBytes { source -> Int in
                 guard let src = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                if source.count >= 16_384 {
+                    let probe = compression_encode_buffer(slot.output, 4_064, src, 4_096, slot.scratch, COMPRESSION_LZFSE)
+                    if probe == 0 || probe >= 4_064 { return 0 }
+                }
                 return compression_encode_buffer(slot.output, maxEncoded, src, source.count, slot.scratch, COMPRESSION_LZFSE)
             }
             guard length > 0, length <= maxEncoded else { return nil }
@@ -1458,10 +1462,7 @@ struct DroneIdempotencyLedger {
     let maximumEntries: Int
     let lifetime: TimeInterval
 
-    init(
-        maximumEntries: Int = DroneLimits.maxIdempotencyEntries,
-        lifetime: TimeInterval = DroneLimits.idempotencyLifetime
-    ) {
+    init(maximumEntries: Int = DroneLimits.maxIdempotencyEntries, lifetime: TimeInterval = DroneLimits.idempotencyLifetime) {
         self.maximumEntries = maximumEntries
         self.lifetime = lifetime
     }
@@ -1469,25 +1470,16 @@ struct DroneIdempotencyLedger {
     var count: Int { entries.count }
 
     mutating func response(for request: DroneEnvelope, now: TimeInterval) throws -> DroneEnvelope? {
-        guard request.kind == .create, let key = request.idempotencyKey,
-              let entry = entries[key]
-        else { return nil }
-        if now - entry.storedAt >= lifetime {
-            entries.removeValue(forKey: key)
-            return nil
-        }
+        guard request.kind == .create, let key = request.idempotencyKey, let entry = entries[key] else { return nil }
+        if now - entry.storedAt >= lifetime { entries.removeValue(forKey: key); return nil }
         guard entry.request == request else { throw DroneProtocolError.idempotencyConflict }
         return entry.response
     }
 
-    mutating func store(
-        request: DroneEnvelope,
-        response: DroneEnvelope,
-        now: TimeInterval
-    ) throws {
-        guard request.kind == .create, response.kind == .created,
-              let key = request.idempotencyKey
-        else { throw DroneProtocolError.malformedMessage }
+    mutating func store(request: DroneEnvelope, response: DroneEnvelope, now: TimeInterval) throws {
+        guard request.kind == .create, response.kind == .created, let key = request.idempotencyKey else {
+            throw DroneProtocolError.malformedMessage
+        }
         if let existing = try self.response(for: request, now: now) {
             guard existing == response else { throw DroneProtocolError.idempotencyConflict }
             return
