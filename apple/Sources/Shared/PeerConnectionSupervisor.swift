@@ -130,9 +130,17 @@ final class VirtualPeerSupervisorClock: PeerSupervisorClock {
         await settle(passes: yieldPasses)
     }
 
+    func waitForSleepers(atLeast count: Int = 1, timeout: Duration = .seconds(2)) async {
+        let deadline = ContinuousClock.now + timeout
+        while pendingSleeperCount < count && ContinuousClock.now < deadline {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
     func settle(passes: Int = 8) async {
         for _ in 0 ..< max(1, passes) { await Task.yield() }
-        try? await Task.sleep(for: .milliseconds(2))
+        try? await Task.sleep(for: .milliseconds(5))
         for _ in 0 ..< max(1, passes) { await Task.yield() }
     }
 }
@@ -1475,8 +1483,7 @@ extension PeerConnectionSupervisor {
         }
         let baseNanos = max(1, configuration.retryBaseDelay.peerSupervisorNanoseconds)
         let maxNanos = max(baseNanos, configuration.retryMaxDelay.peerSupervisorNanoseconds)
-        let shift = min(max(failureCount, 0), 16)
-        let scaled = baseNanos.multipliedReportingOverflow(by: Int64(1 << shift))
+        let scaled = baseNanos.multipliedReportingOverflow(by: Int64(1 << min(max(failureCount, 0), 16)))
         let ceiling = scaled.overflow ? maxNanos : min(maxNanos, scaled.partialValue)
         return .nanoseconds(Int64(Double(ceiling) * (0.5 + unit * 0.5)))
     }
@@ -1485,11 +1492,8 @@ extension PeerConnectionSupervisor {
         var result: [[PeerRouteDescriptor]] = []
         for route in sorted {
             if var last = result.last, last.first?.kind == route.kind {
-                last.append(route)
-                result[result.count - 1] = last
-            } else {
-                result.append([route])
-            }
+                last.append(route); result[result.count - 1] = last
+            } else { result.append([route]) }
         }
         return result
     }

@@ -54,6 +54,7 @@ struct PeerConnectionSupervisorTests {
         )
         let startedAt = clock.now()
         await supervisor.start()
+        await clock.waitForSleepers()
         await clock.advance(by: .milliseconds(50))
 
         let snapshot = await supervisor.snapshot
@@ -90,6 +91,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clockA, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supA.start()
+        await clockA.waitForSleepers()
         await clockA.advance(by: .milliseconds(490))
         #expect(driverA.dialedRouteIDs == [tailnet.id])
         #expect(await supA.snapshot.phase == .connecting)
@@ -114,6 +116,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clockB, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supB.start()
+        await clockB.waitForSleepers()
         await clockB.advance(by: .milliseconds(350))
         #expect(await supB.snapshot.phase == .connected)
         #expect(await supB.snapshot.activeRoute == lan)
@@ -139,6 +142,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clockC, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supC.start()
+        await clockC.waitForSleepers(atLeast: 2)
         await clockC.advance(by: .milliseconds(40))
         #expect(await supC.snapshot.phase == .connected)
         #expect(await supC.snapshot.activeRoute == lanFast)
@@ -168,6 +172,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clock, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supervisor.start()
+        await clock.waitForSleepers()
         await clock.advance(by: .milliseconds(50))
         #expect(await supervisor.snapshot.activeRoute == tailnet)
         let initialTailnetLease = try #require(driver.createdLeases.last)
@@ -235,6 +240,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clock, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supervisor.start()
+        await clock.waitForSleepers()
         await clock.advance(by: .milliseconds(60))
         let firstLease = try #require(driver.createdLeases.first)
         let firstGen = await supervisor.snapshot.generation
@@ -326,6 +332,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clockHealthy, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supHealthy.start()
+        await clockHealthy.waitForSleepers()
         await clockHealthy.advance(by: .milliseconds(40))
         let healthyLease = try #require(driverHealthy.createdLeases.first)
         let healthyGen = await supHealthy.snapshot.generation
@@ -361,6 +368,7 @@ struct PeerConnectionSupervisorTests {
             backgroundLease: BackgroundConnectionLease(clock: clock, platformTasks: NoopPlatformBackgroundTaskProvider())
         )
         await supervisor.start()
+        await clock.waitForSleepers()
         await clock.advance(by: .milliseconds(40))
         #expect(await supervisor.snapshot.activeRoute == lan)
         let activeLAN = try #require(driver.createdLeases.first)
@@ -472,6 +480,7 @@ struct PeerConnectionSupervisorTests {
         )
         #expect(await supervisor.snapshot.recommendedQualityTier == .constrained)
         await supervisor.start()
+        await clock.waitForSleepers()
         await clock.advance(by: .milliseconds(50))
 
         // Enter background with no active use: active during 30 s grace, then paused past 30 s.
