@@ -270,6 +270,69 @@ struct DronePortForwardTests {
         #expect(FileManager.default.isExecutableFile(atPath: droneOpen.path))
     }
 
+    // MARK: - TCP_NODELAY / Keepalive & Coalesced Adaptive Worker Port Sweep (#558)
+
+    @Test func forwardSocketConfiguresTCPNoDelayKeepaliveAndReadChunkSize() throws {
+        let params = DroneForwardSocket.makeTCPParameters()
+        #expect(!params.includePeerToPeer)
+        let tcp = try #require(params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)
+        #expect(tcp.noDelay)
+        #expect(tcp.enableKeepalive)
+        #expect(tcp.keepaliveIdle == DroneTransportDefaults.tcpKeepaliveIdleSeconds)
+        #expect(tcp.keepaliveInterval == DroneTransportDefaults.tcpKeepaliveIntervalSeconds)
+        #expect(tcp.keepaliveCount == DroneTransportDefaults.tcpKeepaliveCount)
+        #expect(DroneForwardSocket.readChunkBytes == 65_536)
+
+        let socket = try DroneForwardSocket(port: 8_080, ipv6: false)
+        defer { socket.close() }
+        let socketTCP = try #require(socket.parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)
+        #expect(socketTCP.noDelay)
+        #expect(socketTCP.enableKeepalive)
+        #expect(socketTCP.keepaliveIdle == 15)
+        #expect(socketTCP.keepaliveInterval == 5)
+        #expect(socketTCP.keepaliveCount == 3)
+    }
+
+    @Test func coalescedPortSweepBacksOffWhenStableAndSkipsUnchangedChildPIDTrees() throws {
+        var scheduler = DronePortSweepScheduler()
+        #expect(scheduler.policy.activeInterval == .milliseconds(500))
+        #expect(scheduler.policy.idleInterval == .milliseconds(2_000))
+        #expect(scheduler.currentInterval == .milliseconds(500))
+        #expect(!scheduler.isIdle)
+
+        // Two stable sweeps stay active; third stable sweep backs off to 2,000 ms.
+        scheduler.recordSweep(hadActivity: false)
+        #expect(scheduler.currentInterval == .milliseconds(500))
+        scheduler.recordSweep(hadActivity: false)
+        #expect(scheduler.currentInterval == .milliseconds(500))
+        scheduler.recordSweep(hadActivity: false)
+        #expect(scheduler.currentInterval == .milliseconds(2_000))
+        #expect(scheduler.isIdle)
+
+        // Any activity snaps back to 500 ms immediately.
+        scheduler.recordSweep(hadActivity: true)
+        #expect(scheduler.currentInterval == .milliseconds(500))
+        #expect(!scheduler.isIdle)
+
+        // Unchanged child PID tree skips full FD scans until periodic safety threshold.
+        let child = try startChildLoopbackServer(ipv6: false)
+        defer { child.terminate(); child.waitUntilExit() }
+        let root = try #require(DronePortDiscovery.identify(child.processIdentifier))
+        let firstTree = try #require(DroneChildProcessTree.snapshot(root: root))
+        let secondTree = try #require(DroneChildProcessTree.snapshot(root: root))
+        #expect(firstTree == secondTree)
+
+        #expect(scheduler.shouldRunFullFDScan(previousTree: nil, currentTree: firstTree, skippedSweeps: 0))
+        #expect(!scheduler.shouldRunFullFDScan(previousTree: firstTree, currentTree: secondTree, skippedSweeps: 0))
+        #expect(!scheduler.shouldRunFullFDScan(previousTree: firstTree, currentTree: secondTree, skippedSweeps: 5))
+        #expect(scheduler.shouldRunFullFDScan(previousTree: firstTree, currentTree: secondTree, skippedSweeps: 6))
+
+        // Adding or changing a child PID immediately triggers a full FD scan.
+        var mutatedTree = secondTree
+        mutatedTree.insert(DroneProcessIdentityKey(pid: root.pid + 999, parent: root.pid, seconds: root.seconds, microseconds: root.microseconds))
+        #expect(scheduler.shouldRunFullFDScan(previousTree: firstTree, currentTree: mutatedTree, skippedSweeps: 0))
+    }
+
     // MARK: - Helpers
 
     private struct ChildLoopbackServer {

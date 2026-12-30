@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UIKit
 @testable import Walkie
 
 @Suite("Wingman ephemeral commands")
@@ -191,4 +192,97 @@ struct WingmanCommandTests {
         #expect(lateAcceptanceFinished)
         #expect(!state.isInFlight)
     }
+
+    @Test("Wingman command fails closed and rolls back ledger when reliable transport send fails (#552)")
+    func wingmanReliableSendFailureDoesNotAcknowledge() async {
+        let delegate = PhoneSessionDelegate()
+        let service = PeerSyncService(role: .browser, displayName: "Walkie Disconnected Test")
+        delegate.syncService = service
+        // Force connected ledger flag while underlying transport has no connected peer,
+        // proving `handleWingmanCommand` waits for real `sendReliably` success.
+        delegate.updatePilotConnected(true)
+
+        let command = WingmanGesturePayload.Command(id: UUID(), sentAt: Date())
+        let status: String = await withCheckedContinuation { continuation in
+            delegate.handleWingmanCommand(command, transport: "test") { reply in
+                continuation.resume(returning: reply["status"] as? String ?? "")
+            }
+        }
+        #expect(status == "failed")
+
+        // Because the failed send rolled back the ledger, retrying the same ID
+        // is not falsely acknowledged as an already-executed duplicate.
+        let retryStatus: String = await withCheckedContinuation { continuation in
+            delegate.handleWingmanCommand(command, transport: "test") { reply in
+                continuation.resume(returning: reply["status"] as? String ?? "")
+            }
+        }
+        #expect(retryStatus == "failed")
+    }
+
+    @Test("Wingman routes Enter through active dictation handler and replies accepted on success (#552)")
+    func wingmanRoutesThroughDictationPinning() async {
+        let delegate = PhoneSessionDelegate()
+        let service = PeerSyncService(role: .browser, displayName: "Walkie Pinning Test")
+        delegate.syncService = service
+        delegate.updatePilotConnected(true)
+
+        let executed = LockedFlag()
+        delegate.dictationEnterHandler = {
+            executed.setTrue()
+            return true
+        }
+
+        let command = WingmanGesturePayload.Command(id: UUID(), sentAt: Date())
+        let status: String = await withCheckedContinuation { continuation in
+            delegate.handleWingmanCommand(command, transport: "test") { reply in
+                continuation.resume(returning: reply["status"] as? String ?? "")
+            }
+        }
+        #expect(status == "accepted")
+        #expect(executed.value)
+    }
+
+    @Test("WalkieSyncStore defers Keychain-backed service pre-warm until protected data is available (#560)")
+    @MainActor
+    func syncStoreProtectedDataGate() async {
+        let center = NotificationCenter()
+        let unlocked = LockedFlag()
+        let createdCount = LockedCounter()
+        let store = WalkieSyncStore(
+            isProtectedDataAvailable: { unlocked.value },
+            notificationCenter: center,
+            serviceFactory: { name in
+                createdCount.increment()
+                return PeerSyncService(role: .browser, displayName: name, usesEphemeralIdentity: true)
+            }
+        )
+
+        store.prewarmIfProtectedDataAvailable(displayName: "Locked Phone")
+        #expect(store.service == nil)
+        #expect(createdCount.value == 0)
+
+        unlocked.setTrue()
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        let service = await store.ensureServiceAsync(displayName: "Unlocked Phone")
+        #expect(service != nil)
+        #expect(createdCount.value == 1)
+        service?.stop()
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var value: Bool { lock.withLock { flag } }
+    func setTrue() { lock.withLock { flag = true } }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
 }

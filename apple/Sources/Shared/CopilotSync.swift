@@ -69,6 +69,16 @@ public enum CopilotSync {
         value.isFinite && value >= 0 && value <= 32_503_680_000
     }
 
+    static func optionalEpoch(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return epoch(value)
+    }
+
+    static func isValidOptionalEpoch(_ value: Double?) -> Bool {
+        guard let value else { return true }
+        return isValidEpoch(value)
+    }
+
     // MARK: - Workspaces
 
     /// A pane's kind. Unknown raw values (a newer Pilot) decode as `other`
@@ -277,6 +287,100 @@ public enum CopilotSync {
         }
     }
 
+    /// Incremental patch against `(stateLogID, baseRevision)` so single-field
+    /// workspace/pane/job updates transmit only changed slices instead of the
+    /// full workspace graph.
+    public struct StateDelta: Codable, Hashable, Sendable {
+        public let baseRevision: UInt64
+        /// Complete ordered workspace IDs when workspace membership or order
+        /// changed; `nil` when order is unchanged.
+        public let workspaceOrder: [UUID]?
+        public let upsertedWorkspaces: [Workspace]?
+        public let removedWorkspaceIDs: [UUID]?
+        public let sidebar: [SidebarItem]?
+        public let upsertedJobs: [Job]?
+        public let removedJobPaneIDs: [UUID]?
+        public let promptsUpdated: Bool?
+        public let prompts: [CompanionInteractivePrompt]?
+        public let cockpitWorkspaceIDUpdated: Bool?
+        public let cockpitWorkspaceID: UUID?
+
+        public init(
+            baseRevision: UInt64,
+            workspaceOrder: [UUID]? = nil,
+            upsertedWorkspaces: [Workspace]? = nil,
+            removedWorkspaceIDs: [UUID]? = nil,
+            sidebar: [SidebarItem]? = nil,
+            upsertedJobs: [Job]? = nil,
+            removedJobPaneIDs: [UUID]? = nil,
+            promptsUpdated: Bool? = nil,
+            prompts: [CompanionInteractivePrompt]? = nil,
+            cockpitWorkspaceIDUpdated: Bool? = nil,
+            cockpitWorkspaceID: UUID? = nil
+        ) {
+            self.baseRevision = baseRevision
+            self.workspaceOrder = workspaceOrder.map { Array($0.prefix(CopilotSync.maxWorkspaces)) }
+            self.upsertedWorkspaces = upsertedWorkspaces.map { Array($0.prefix(CopilotSync.maxWorkspaces)) }
+            self.removedWorkspaceIDs = removedWorkspaceIDs.map { Array($0.prefix(CopilotSync.maxWorkspaces)) }
+            self.sidebar = sidebar.map { Array($0.prefix(CopilotSync.maxWorkspaces + CopilotSync.maxGroups)) }
+            self.upsertedJobs = upsertedJobs.map { Array($0.prefix(CopilotSync.maxJobs)) }
+            self.removedJobPaneIDs = removedJobPaneIDs.map { Array($0.prefix(CopilotSync.maxJobs)) }
+            self.promptsUpdated = promptsUpdated
+            self.prompts = prompts.map { Array($0.filter(\.isWithinBounds).prefix(32)) }
+            self.cockpitWorkspaceIDUpdated = cockpitWorkspaceIDUpdated
+            self.cockpitWorkspaceID = cockpitWorkspaceID
+        }
+
+        var isWithinBounds: Bool {
+            (workspaceOrder?.count ?? 0) <= CopilotSync.maxWorkspaces
+                && (upsertedWorkspaces?.count ?? 0) <= CopilotSync.maxWorkspaces
+                && (upsertedWorkspaces?.allSatisfy(\.isWithinBounds) ?? true)
+                && (removedWorkspaceIDs?.count ?? 0) <= CopilotSync.maxWorkspaces
+                && (sidebar?.count ?? 0) <= CopilotSync.maxWorkspaces + CopilotSync.maxGroups
+                && (sidebar?.allSatisfy(\.isWithinBounds) ?? true)
+                && (upsertedJobs?.count ?? 0) <= CopilotSync.maxJobs
+                && (upsertedJobs?.allSatisfy(\.isWithinBounds) ?? true)
+                && (removedJobPaneIDs?.count ?? 0) <= CopilotSync.maxJobs
+                && (prompts?.count ?? 0) <= 32
+                && (prompts?.allSatisfy(\.isWithinBounds) ?? true)
+        }
+
+        var bounded: StateDelta {
+            StateDelta(
+                baseRevision: baseRevision,
+                workspaceOrder: workspaceOrder,
+                upsertedWorkspaces: upsertedWorkspaces?.prefix(CopilotSync.maxWorkspaces).map { workspace in
+                    Workspace(
+                        id: workspace.id, name: workspace.name, isPinned: workspace.isPinned, branch: workspace.branch,
+                        badgeCount: workspace.badgeCount, openTaskCount: workspace.openTaskCount,
+                        hasRepository: workspace.hasRepository, axis: workspace.axis,
+                        panes: workspace.panes.prefix(CopilotSync.maxPanesPerWorkspace).map {
+                            Pane(id: $0.id, kind: $0.kind, title: $0.title, detail: $0.detail,
+                                 isCollapsed: $0.isCollapsed, sizeFraction: $0.sizeFraction,
+                                 droneName: $0.droneName, droneStatus: $0.droneStatus)
+                        },
+                        selectedPaneID: workspace.selectedPaneID
+                    )
+                },
+                removedWorkspaceIDs: removedWorkspaceIDs,
+                sidebar: sidebar?.prefix(CopilotSync.maxWorkspaces + CopilotSync.maxGroups).map { item in
+                    guard case .group(let group) = item else { return item }
+                    return .group(Group(id: group.id, name: group.name, workspaceIDs: group.workspaceIDs))
+                },
+                upsertedJobs: upsertedJobs?.prefix(CopilotSync.maxJobs).map {
+                    Job(paneID: $0.paneID, workspaceID: $0.workspaceID, title: $0.title, agentName: $0.agentName,
+                        state: $0.state, blocker: $0.blocker, since: $0.since, droneName: $0.droneName,
+                        failed: $0.failed, harvestReady: $0.harvestReady)
+                },
+                removedJobPaneIDs: removedJobPaneIDs,
+                promptsUpdated: promptsUpdated,
+                prompts: prompts,
+                cockpitWorkspaceIDUpdated: cockpitWorkspaceIDUpdated,
+                cockpitWorkspaceID: cockpitWorkspaceID
+            )
+        }
+    }
+
     /// Everything the sidebar and workspace area show.
     public struct State: Codable, Hashable, Sendable {
         public static let schemaVersion = 1
@@ -290,22 +394,41 @@ public enum CopilotSync {
         public let prompts: [CompanionInteractivePrompt]?
         /// The workspace showing on Pilot; informational only.
         public let cockpitWorkspaceID: UUID?
+        /// Monotonic state revision for incremental delta sync.
+        public let revision: UInt64?
+        /// Session log identifier pairing revisions to one publisher session.
+        public let stateLogID: UUID?
+        /// Present only when this packet carries an incremental delta against
+        /// `(stateLogID, delta.baseRevision)` instead of a full replacement.
+        public let delta: StateDelta?
 
         public init(workspaces: [Workspace] = [], sidebar: [SidebarItem] = [], jobs: [Job] = [],
-                    cockpitWorkspaceID: UUID? = nil, prompts: [CompanionInteractivePrompt]? = nil) {
+                    cockpitWorkspaceID: UUID? = nil, prompts: [CompanionInteractivePrompt]? = nil,
+                    revision: UInt64? = nil, stateLogID: UUID? = nil, delta: StateDelta? = nil) {
             version = Self.schemaVersion
             self.workspaces = Array(workspaces.prefix(CopilotSync.maxWorkspaces))
             self.sidebar = Array(sidebar.prefix(CopilotSync.maxWorkspaces + CopilotSync.maxGroups))
             self.jobs = Array(jobs.prefix(CopilotSync.maxJobs))
             self.cockpitWorkspaceID = cockpitWorkspaceID
             self.prompts = prompts.map { Array($0.filter(\.isWithinBounds).prefix(32)) }
+            self.revision = revision
+            self.stateLogID = stateLogID
+            self.delta = delta
         }
 
         public var attentionCount: Int { jobs.count(where: \.needsAttention) }
         public func workspace(_ id: UUID?) -> Workspace? { workspaces.first { $0.id == id } }
 
         var isWithinBounds: Bool {
-            version == Self.schemaVersion
+            let deltaValid: Bool
+            if let delta {
+                deltaValid = delta.isWithinBounds
+                    && stateLogID != nil
+                    && revision.map { $0 > delta.baseRevision } ?? false
+            } else {
+                deltaValid = true
+            }
+            return version == Self.schemaVersion
                 && workspaces.count <= CopilotSync.maxWorkspaces
                 && sidebar.count <= CopilotSync.maxWorkspaces + CopilotSync.maxGroups
                 && jobs.count <= CopilotSync.maxJobs
@@ -313,6 +436,7 @@ public enum CopilotSync {
                 && sidebar.allSatisfy(\.isWithinBounds)
                 && jobs.allSatisfy(\.isWithinBounds)
                 && (prompts?.count ?? 0) <= 32 && (prompts?.allSatisfy(\.isWithinBounds) ?? true)
+                && deltaValid
         }
 
         var bounded: State {
@@ -334,8 +458,147 @@ public enum CopilotSync {
                     Job(paneID: $0.paneID, workspaceID: $0.workspaceID, title: $0.title, agentName: $0.agentName,
                         state: $0.state, blocker: $0.blocker, since: $0.since, droneName: $0.droneName, failed: $0.failed, harvestReady: $0.harvestReady)
                 },
-                cockpitWorkspaceID: cockpitWorkspaceID, prompts: prompts
+                cockpitWorkspaceID: cockpitWorkspaceID, prompts: prompts,
+                revision: revision, stateLogID: stateLogID, delta: delta?.bounded
             )
+        }
+
+        /// Builds an incremental delta packet turning `previous` into `next`.
+        public static func makeDelta(
+            from previous: State,
+            to next: State,
+            baseRevision: UInt64,
+            nextRevision: UInt64,
+            stateLogID: UUID
+        ) -> State {
+            let previousByID = Dictionary(uniqueKeysWithValues: previous.workspaces.map { ($0.id, $0) })
+            let nextIDs = next.workspaces.map(\.id)
+            let previousIDs = previous.workspaces.map(\.id)
+            let nextIDSet = Set(nextIDs)
+
+            let upsertedWorkspaces = next.workspaces.filter { previousByID[$0.id] != $0 }
+            let removedWorkspaceIDs = previousIDs.filter { !nextIDSet.contains($0) }
+            let workspaceOrder: [UUID]? = nextIDs == previousIDs ? nil : nextIDs
+
+            let sidebarPatch: [SidebarItem]? = next.sidebar == previous.sidebar ? nil : next.sidebar
+
+            let previousJobsByID = Dictionary(uniqueKeysWithValues: previous.jobs.map { ($0.paneID, $0) })
+            let nextJobIDs = Set(next.jobs.map(\.paneID))
+            let upsertedJobs = next.jobs.filter { previousJobsByID[$0.paneID] != $0 }
+            let removedJobPaneIDs = previous.jobs.map(\.paneID).filter { !nextJobIDs.contains($0) }
+
+            let promptsChanged = (previous.prompts ?? []) != (next.prompts ?? [])
+            let cockpitChanged = previous.cockpitWorkspaceID != next.cockpitWorkspaceID
+
+            let delta = StateDelta(
+                baseRevision: baseRevision,
+                workspaceOrder: workspaceOrder,
+                upsertedWorkspaces: upsertedWorkspaces.isEmpty ? nil : upsertedWorkspaces,
+                removedWorkspaceIDs: removedWorkspaceIDs.isEmpty ? nil : removedWorkspaceIDs,
+                sidebar: sidebarPatch,
+                upsertedJobs: upsertedJobs.isEmpty ? nil : upsertedJobs,
+                removedJobPaneIDs: removedJobPaneIDs.isEmpty ? nil : removedJobPaneIDs,
+                promptsUpdated: promptsChanged ? true : nil,
+                prompts: promptsChanged ? next.prompts : nil,
+                cockpitWorkspaceIDUpdated: cockpitChanged ? true : nil,
+                cockpitWorkspaceID: cockpitChanged ? next.cockpitWorkspaceID : nil
+            )
+            return State(
+                workspaces: [],
+                sidebar: [],
+                jobs: [],
+                cockpitWorkspaceID: nil,
+                prompts: nil,
+                revision: nextRevision,
+                stateLogID: stateLogID,
+                delta: delta
+            )
+        }
+
+        /// Applies either a full state replacement or a cursor-matched delta.
+        /// Returns `nil` when a delta's `(stateLogID, baseRevision)` cursor
+        /// does not match `self`, signaling the client to request a full state.
+        public func applying(_ incoming: State) -> State? {
+            guard let delta = incoming.delta else {
+                return incoming
+            }
+            guard let incomingLogID = incoming.stateLogID,
+                  let incomingRevision = incoming.revision,
+                  let currentLogID = stateLogID,
+                  let currentRevision = revision,
+                  incomingLogID == currentLogID,
+                  delta.baseRevision == currentRevision,
+                  incomingRevision == currentRevision &+ 1 else {
+                return nil
+            }
+
+            var workspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
+            if let removed = delta.removedWorkspaceIDs {
+                for id in removed {
+                    workspacesByID.removeValue(forKey: id)
+                }
+            }
+            if let upserted = delta.upsertedWorkspaces {
+                for workspace in upserted {
+                    workspacesByID[workspace.id] = workspace
+                }
+            }
+
+            let orderedWorkspaces: [Workspace]
+            if let order = delta.workspaceOrder {
+                orderedWorkspaces = order.compactMap { workspacesByID[$0] }
+            } else {
+                var result: [Workspace] = []
+                result.reserveCapacity(workspacesByID.count)
+                var seen = Set<UUID>()
+                for existing in workspaces {
+                    if let updated = workspacesByID[existing.id], seen.insert(existing.id).inserted {
+                        result.append(updated)
+                    }
+                }
+                if let upserted = delta.upsertedWorkspaces {
+                    for workspace in upserted where seen.insert(workspace.id).inserted {
+                        result.append(workspace)
+                    }
+                }
+                orderedWorkspaces = result
+            }
+
+            var jobsByPaneID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.paneID, $0) })
+            var jobOrder = jobs.map(\.paneID)
+            if let removedJobs = delta.removedJobPaneIDs {
+                let removedSet = Set(removedJobs)
+                for paneID in removedSet {
+                    jobsByPaneID.removeValue(forKey: paneID)
+                }
+                jobOrder.removeAll { removedSet.contains($0) }
+            }
+            if let upsertedJobs = delta.upsertedJobs {
+                var existingOrderSet = Set(jobOrder)
+                for job in upsertedJobs {
+                    jobsByPaneID[job.paneID] = job
+                    if existingOrderSet.insert(job.paneID).inserted {
+                        jobOrder.append(job.paneID)
+                    }
+                }
+            }
+            let nextJobs = jobOrder.compactMap { jobsByPaneID[$0] }
+
+            let nextSidebar = delta.sidebar ?? sidebar
+            let nextPrompts = delta.promptsUpdated == true ? delta.prompts : prompts
+            let nextCockpit = delta.cockpitWorkspaceIDUpdated == true ? delta.cockpitWorkspaceID : cockpitWorkspaceID
+
+            let merged = State(
+                workspaces: orderedWorkspaces,
+                sidebar: nextSidebar,
+                jobs: nextJobs,
+                cockpitWorkspaceID: nextCockpit,
+                prompts: nextPrompts,
+                revision: incomingRevision,
+                stateLogID: incomingLogID,
+                delta: nil
+            )
+            return merged.isWithinBounds ? merged : nil
         }
     }
 
@@ -399,15 +662,26 @@ public enum CopilotSync {
         public let url: String
         public let assignees: [String]
         public let age: String
+        /// Optional raw creation epoch (seconds since 1970) so Copilot formats
+        /// relative ages locally without Pilot resending inspector lists every 30s.
+        public let createdAt: Double?
 
         public var id: Int { number }
 
-        public init(number: Int, title: String, url: String, assignees: [String], age: String) {
+        public init(
+            number: Int,
+            title: String,
+            url: String,
+            assignees: [String],
+            age: String,
+            createdAt: Double? = nil
+        ) {
             self.number = number
             self.title = CopilotSync.text(title, max: CopilotSync.maxDetailLength)
             self.url = CopilotSync.text(url, max: CopilotSync.maxURLLength)
             self.assignees = assignees.prefix(CopilotSync.maxAssignees).map { CopilotSync.text($0) }
             self.age = CopilotSync.text(age, max: 32)
+            self.createdAt = CopilotSync.optionalEpoch(createdAt)
         }
 
         var isWithinBounds: Bool {
@@ -416,6 +690,7 @@ public enum CopilotSync {
                 && assignees.count <= CopilotSync.maxAssignees
                 && assignees.allSatisfy { CopilotSync.isValidText($0) }
                 && CopilotSync.isValidText(age, max: 32)
+                && CopilotSync.isValidOptionalEpoch(createdAt)
         }
     }
 
@@ -474,6 +749,10 @@ public enum CopilotSync {
         }
     }
 
+    public enum InspectorSection: String, Codable, Hashable, Sendable, CaseIterable {
+        case actions, tasks, pullRequests
+    }
+
     /// The repository lists for the workspace Copilot subscribed to.
     public struct Inspector: Codable, Hashable, Sendable {
         public let workspaceID: UUID
@@ -481,14 +760,19 @@ public enum CopilotSync {
         public let actions: Listing<ActionRun>
         public let tasks: Listing<Issue>
         public let pullRequests: Listing<PullRequest>
+        /// When non-nil, only the listed sections are carried in this update;
+        /// omitted sections remain unchanged in Copilot's local replica.
+        public let sections: [InspectorSection]?
 
         public init(workspaceID: UUID, repositoryName: String? = nil, actions: Listing<ActionRun> = .init(),
-                    tasks: Listing<Issue> = .init(), pullRequests: Listing<PullRequest> = .init()) {
+                    tasks: Listing<Issue> = .init(), pullRequests: Listing<PullRequest> = .init(),
+                    sections: [InspectorSection]? = nil) {
             self.workspaceID = workspaceID
             self.repositoryName = CopilotSync.optionalText(repositoryName)
             self.actions = actions
             self.tasks = tasks
             self.pullRequests = pullRequests
+            self.sections = sections.map { Array($0.prefix(InspectorSection.allCases.count)) }
         }
 
         var isWithinBounds: Bool {
@@ -496,6 +780,7 @@ public enum CopilotSync {
                 && actions.hasValidEnvelope && actions.rows.allSatisfy(\.isWithinBounds)
                 && tasks.hasValidEnvelope && tasks.rows.allSatisfy(\.isWithinBounds)
                 && pullRequests.hasValidEnvelope && pullRequests.rows.allSatisfy(\.isWithinBounds)
+                && (sections?.count ?? 0) <= InspectorSection.allCases.count
         }
 
         var bounded: Inspector {
@@ -507,12 +792,38 @@ public enum CopilotSync {
                               conclusion: $0.conclusion, duration: $0.duration, elapsed: $0.elapsed, url: $0.url, actor: $0.actor)
                 }, isLoading: actions.isLoading, hasLoaded: actions.hasLoaded, error: actions.error),
                 tasks: .init(rows: tasks.rows.prefix(CopilotSync.maxInspectorRows).map {
-                    Issue(number: $0.number, title: $0.title, url: $0.url, assignees: $0.assignees, age: $0.age)
+                    Issue(number: $0.number, title: $0.title, url: $0.url, assignees: $0.assignees,
+                          age: $0.age, createdAt: $0.createdAt)
                 }, isLoading: tasks.isLoading, hasLoaded: tasks.hasLoaded, error: tasks.error),
                 pullRequests: .init(rows: pullRequests.rows.prefix(CopilotSync.maxInspectorRows).map {
                     PullRequest(number: $0.number, title: $0.title, url: $0.url, state: $0.state, isDraft: $0.isDraft,
                                 author: $0.author, branch: $0.branch, elapsed: $0.elapsed)
-                }, isLoading: pullRequests.isLoading, hasLoaded: pullRequests.hasLoaded, error: pullRequests.error)
+                }, isLoading: pullRequests.isLoading, hasLoaded: pullRequests.hasLoaded, error: pullRequests.error),
+                sections: sections
+            )
+        }
+
+        /// Merges a full or per-section inspector update into `self`.
+        public func applying(_ update: Inspector) -> Inspector {
+            guard let updatedSections = update.sections,
+                  update.workspaceID == workspaceID else {
+                return Inspector(
+                    workspaceID: update.workspaceID,
+                    repositoryName: update.repositoryName,
+                    actions: update.actions,
+                    tasks: update.tasks,
+                    pullRequests: update.pullRequests,
+                    sections: nil
+                )
+            }
+            let changed = Set(updatedSections)
+            return Inspector(
+                workspaceID: workspaceID,
+                repositoryName: update.repositoryName ?? repositoryName,
+                actions: changed.contains(.actions) ? update.actions : actions,
+                tasks: changed.contains(.tasks) ? update.tasks : tasks,
+                pullRequests: changed.contains(.pullRequests) ? update.pullRequests : pullRequests,
+                sections: nil
             )
         }
     }
@@ -531,6 +842,8 @@ public enum CopilotSync {
         /// repository polling Pilot runs on Copilot's behalf.
         case subscribeInspector(workspaceID: UUID?, tab: InspectorTab)
         case refreshInspector
+        /// Request a fresh full `State` snapshot after a delta revision mismatch.
+        case requestFullState
         case markJobSeen(paneID: UUID)
         case setPinned(workspaceID: UUID, isPinned: Bool)
         case renameWorkspace(workspaceID: UUID, name: String)

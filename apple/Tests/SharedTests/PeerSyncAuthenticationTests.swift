@@ -350,7 +350,10 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         guard case .message(let payload)? = copilot.open(command) else {
             return XCTFail("the peer must accept the authenticated command")
         }
-        XCTAssertNotNil(try? JSONDecoder().decode(SyncMessage.self, from: payload))
+        guard case .mouseClick(let click) = try? SyncMessage.decodeWire(payload, using: JSONDecoder()) else {
+            return XCTFail("expected compact mouseClick message")
+        }
+        XCTAssertEqual(click, MouseClick(button: 0))
         let connected = await waitUntil { harness.service.isConnected }
         XCTAssertTrue(connected)
         XCTAssertEqual(harness.transport.disconnectCount, disconnectsAfterStart)
@@ -427,6 +430,155 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         guard case .helloResponse? = copilot.open(sent[1]) else {
             return XCTFail("the fresh hello must be a valid start of a new handshake")
         }
+    }
+
+    func testPooledLZFSECompressedPayloadRoundTripsRepeatedly() throws {
+        let keys = makeAuthenticators()
+        var pilot = keys.pilot
+        var copilot = keys.copilot
+        try authenticate(&pilot, &copilot)
+
+        // Large repeatable JSON payload (> 512 B compression threshold) exercises
+        // the pooled LZFSE encode/decode scratch buffers across many round-trips.
+        let workspaces = (0..<24).map { index in
+            WorkspaceSummary(
+                id: UUID(),
+                name: "workspace-\(index)",
+                isPinned: index < 3,
+                badgeCount: index % 4,
+                tabs: [
+                    TabSummary(
+                        id: UUID(),
+                        title: "Terminal",
+                        systemImageName: "terminal",
+                        kind: .terminal,
+                        subtitle: "~/Developer/project-\(index)",
+                        statusText: "Running swift test",
+                        isActive: index.isMultiple(of: 2)
+                    )
+                ]
+            )
+        }
+        let payload = try JSONEncoder().encode(SyncMessage.workspaceState(WorkspaceState(
+            workspaces: workspaces,
+            selectedWorkspaceID: workspaces.first?.id
+        )))
+        XCTAssertGreaterThan(payload.count, 2_048)
+
+        for _ in 0..<25 {
+            let sealed = try XCTUnwrap(pilot.sealMessage(payload))
+            // Compressed v2 frame should be dramatically smaller than raw JSON.
+            XCTAssertLessThan(sealed.count, payload.count / 2)
+            XCTAssertEqual(copilot.open(sealed), .message(payload))
+        }
+    }
+
+    func testV2HeartbeatPingPongAuthenticatesAndRejectsReplays() throws {
+        let keys = makeAuthenticators()
+        var pilot = keys.pilot
+        var copilot = keys.copilot
+        try authenticate(&pilot, &copilot)
+        XCTAssertTrue(pilot.supportsHeartbeat)
+        XCTAssertTrue(copilot.supportsHeartbeat)
+
+        let ping = try XCTUnwrap(pilot.sealPing(42))
+        guard case .pingResponse(let pong)? = copilot.open(ping) else {
+            return XCTFail("expected authenticated pong response for v2 ping")
+        }
+        XCTAssertNil(copilot.open(ping), "replayed ping must be rejected")
+        XCTAssertEqual(pilot.open(pong), .pong(42))
+        XCTAssertNil(pilot.open(pong), "replayed pong must be rejected")
+    }
+
+    @MainActor
+    func testHeartbeatDetectsUnresponsivePeerAndReconnects() async throws {
+        let keys = makeAuthenticators()
+        let transport = RecordingSyncTransport()
+        let peer = MCPeerID(displayName: "Silent Walkie")
+        let mcSession = MCSession(peer: peer)
+        let service = PeerSyncService(
+            role: .advertiser,
+            displayName: "Pilot Heartbeat Test",
+            authenticator: keys.pilot,
+            transport: transport,
+            authenticationTimeout: 60,
+            reconnectDelay: 0.05,
+            heartbeatInterval: 0.03,
+            heartbeatTimeout: 0.09
+        )
+        var copilot = keys.copilot
+        service.start()
+        await transportBarrier(service)
+        let disconnectsAfterStart = transport.disconnectCount
+
+        transport.connect(peer)
+        service.session(mcSession, peer: peer, didChange: .connected)
+        await transportBarrier(service)
+        let copilotHello = try XCTUnwrap(copilot.beginSession(random: { Data(repeating: 0x21, count: $0) }))
+        guard let pilotHello = transport.sent.first,
+              case .helloResponse(let readyForPilot)? = copilot.open(pilotHello) else {
+            return XCTFail("expected initial hello")
+        }
+        service.session(mcSession, didReceive: copilotHello, fromPeer: peer)
+        service.session(mcSession, didReceive: readyForPilot, fromPeer: peer)
+        let connected = await waitUntil { service.isConnected }
+        XCTAssertTrue(connected)
+
+        // Never answer pings: the heartbeat timeout must tear down the dead link.
+        let tornDown = await waitUntil { transport.disconnectCount > disconnectsAfterStart && !service.isConnected }
+        XCTAssertTrue(tornDown, "dead Multipeer connection must be detected by v2 heartbeat")
+        service.stop()
+    }
+
+    @MainActor
+    func testOutboxQueuesWhileDisconnectedAndFlushesOnReconnect() async throws {
+        let harness = makeServiceHarness(authenticationTimeout: 60)
+        var copilot = harness.copilot
+        harness.service.start()
+        await transportBarrier(harness.service)
+
+        let workspaceID = UUID()
+        harness.service.sendOrQueue(.selectWorkspace(SelectWorkspace(workspaceID: workspaceID)))
+        await transportBarrier(harness.service)
+        XCTAssertTrue(harness.transport.sent.isEmpty, "queued message waits until authenticated")
+
+        harness.transport.connect(harness.peer)
+        harness.service.session(harness.mcSession, peer: harness.peer, didChange: .connected)
+        await transportBarrier(harness.service)
+        let copilotHello = try XCTUnwrap(copilot.beginSession(random: { Data(repeating: 0x25, count: $0) }))
+        guard let pilotHello = harness.transport.sent.first,
+              case .helloResponse(let readyForPilot)? = copilot.open(pilotHello) else {
+            return XCTFail("expected service hello")
+        }
+        harness.service.session(harness.mcSession, didReceive: copilotHello, fromPeer: harness.peer)
+        harness.service.session(harness.mcSession, didReceive: readyForPilot, fromPeer: harness.peer)
+        await transportBarrier(harness.service)
+
+        // sent: [hello, ready, queued selectWorkspace]
+        let flushed = await waitUntil { harness.transport.sent.count >= 3 }
+        XCTAssertTrue(flushed)
+        XCTAssertEqual(copilot.open(harness.transport.sent[1]), .authenticated)
+        guard case .message(let payload)? = copilot.open(harness.transport.sent[2]),
+              case .selectWorkspace(let selected) = try? SyncMessage.decodeWire(payload, using: JSONDecoder()) else {
+            return XCTFail("expected queued selectWorkspace to flush on reconnect")
+        }
+        XCTAssertEqual(selected.workspaceID, workspaceID)
+        harness.service.stop()
+    }
+
+    func testPeerSyncOutboxEnforcesCapacityAndTTL() {
+        let base = Date(timeIntervalSince1970: 5_000)
+        var outbox = PeerSyncOutbox(maxItems: 3, ttl: 300)
+        let ids = (0..<5).map { idx -> (UUID, UInt64) in
+            let ws = UUID()
+            let seq = outbox.enqueue(.selectWorkspace(SelectWorkspace(workspaceID: ws)), now: base.addingTimeInterval(Double(idx)))
+            return (ws, seq)
+        }
+        XCTAssertEqual(outbox.count, 3)
+        XCTAssertEqual(outbox.entries.map(\.id), [ids[2].1, ids[3].1, ids[4].1])
+        // After 5-minute TTL expires, entries are pruned.
+        XCTAssertNil(outbox.peek(now: base.addingTimeInterval(310)))
+        XCTAssertTrue(outbox.isEmpty)
     }
 
     private struct ServiceHarness {

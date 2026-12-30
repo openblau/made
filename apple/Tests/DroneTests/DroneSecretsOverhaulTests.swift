@@ -162,6 +162,89 @@ struct DroneSecretScrubberOverhaulTests {
         let multiInput = "ok1\nA=sk-alpha-1111\nok2\nB=sk-beta-2222\nC=sk-gamma-3333\nok3\n"
         #expect(combined.scrubText(multiInput) == "ok1\nok2\nok3\n")
     }
+
+    @Test func utf8ContinuationBytesStayOnZeroAllocationFastPathWhileC1ControlsTriggerCanonicalization() {
+        let secret = "sk-utf8-c1-secret-77665544"
+        let automaton = DroneAhoCorasickAutomaton(patterns: [Array(secret.utf8)])
+
+        // Valid multi-byte UTF-8 containing 0x80...0x9F continuation bytes (✓, ─, │, 🚀, café, ©, 日本語).
+        let cleanUTF8 = Data("✓ ─── │ 🚀 café naïve © ° 日本語 status ok\r\n".utf8)
+        let cleanResult = cleanUTF8.withUnsafeBytes {
+            automaton.scanRawAndDetectControls($0, start: 0, length: $0.count)
+        }
+        #expect(!cleanResult.matched)
+        #expect(!cleanResult.needsCanonicalization, "Valid UTF-8 continuation bytes must NOT trigger VT500 canonicalization")
+
+        // Standalone raw 8-bit C1 CSI (0x9B) and other raw C1 controls MUST trigger canonicalization.
+        for c1Byte: UInt8 in [0x80, 0x90, 0x9B, 0x9D, 0x9E, 0x9F] {
+            var rawC1 = Data("prefix ".utf8)
+            rawC1.append(c1Byte)
+            rawC1.append(contentsOf: "31mtext\n".utf8)
+            let scan = rawC1.withUnsafeBytes {
+                automaton.scanRawAndDetectControls($0, start: 0, length: $0.count)
+            }
+            #expect(scan.needsCanonicalization, "Standalone 8-bit C1 byte 0x\(String(c1Byte, radix: 16)) must trigger canonicalization")
+        }
+
+        // UTF-8 encoded C1 controls (0xC2 0x80..0x9F, e.g. U+009B CSI) MUST also trigger canonicalization!
+        for scalar in [UnicodeScalar(0x90)!, UnicodeScalar(0x9B)!, UnicodeScalar(0x9D)!] {
+            let utf8C1 = Data("prefix \(scalar)31mtext\n".utf8)
+            let scan = utf8C1.withUnsafeBytes {
+                automaton.scanRawAndDetectControls($0, start: 0, length: $0.count)
+            }
+            #expect(scan.needsCanonicalization, "UTF-8 encoded C1 U+\(String(scalar.value, radix: 16)) must trigger canonicalization")
+        }
+
+        // End-to-end: raw 0x9B C1 CSI secret split is caught, while 64 KiB clean UTF-8 stays fast & untouched.
+        let scrubber = DroneSecretScrubber(secretValues: [secret])
+        var splitC1 = Data("ok\nsk-utf8-c1-".utf8)
+        splitC1.append(0x9B)
+        splitC1.append(contentsOf: "31msecret-77665544\nafter\n".utf8)
+        #expect(scrubber.scrubData(splitC1) == Data("ok\nafter\n".utf8))
+
+        let lineUTF8 = Data("✓ ─────── │ 🚀 building swift target cleanly café\n".utf8)
+        var payload64K = Data(capacity: 64 * 1_024)
+        while payload64K.count < 64 * 1_024 { payload64K.append(lineUTF8) }
+        #expect(scrubber.scrubData(payload64K) == payload64K)
+    }
+
+    @Test func prefixSafeIdleFlushReleasesSafePromptsHoldsSecretPrefixesAndCatchesCrossFlushBSOverwrite() {
+        let secret = "sk-prompt-secret-445566"
+        let scrubber = DroneSecretScrubber(secretValues: [secret], includeEncodedVariants: false)
+        var streaming = scrubber.makeStreamingScrubber()
+
+        // 1. Clean interactive shell prompt flushes immediately on idle.
+        #expect(streaming.scrub(Data("user@host % ".utf8)).isEmpty)
+        #expect(streaming.flushIdleSafePartial() == Data("user@host % ".utf8))
+        #expect(streaming.flushIdleSafePartial().isEmpty)
+
+        // 2. Colored prompt ending in SGR reset (ground VT500 state, visible ends with ' ') flushes cleanly.
+        let coloredPrompt = Data("✓ main % \u{1B}[0m".utf8)
+        #expect(streaming.scrub(coloredPrompt).isEmpty)
+        #expect(streaming.flushIdleSafePartial() == coloredPrompt)
+
+        // 3. Active secret prefix MUST be held (automaton state != 0).
+        #expect(streaming.scrub(Data("tok=sk-prompt-".utf8)).isEmpty)
+        #expect(streaming.flushIdleSafePartial().isEmpty)
+        #expect(streaming.scrub(Data("secret-445566\nsafe-after\n".utf8)) == Data("safe-after\n".utf8))
+
+        // 4. ANSI-split active secret prefix MUST also be held!
+        #expect(streaming.scrub(Data("tok=sk-prompt-\u{1B}[31m".utf8)).isEmpty)
+        #expect(streaming.flushIdleSafePartial().isEmpty)
+        #expect(streaming.scrub(Data("secret-445566\nok-ansi\n".utf8)) == Data("ok-ansi\n".utf8))
+
+        // 5. Incomplete escape sequence MUST be held.
+        #expect(streaming.scrub(Data("prompt \u{1B}[3".utf8)).isEmpty)
+        #expect(streaming.flushIdleSafePartial().isEmpty)
+        #expect(streaming.scrub(Data("2m ok\n".utf8)) == Data("prompt \u{1B}[32m ok\n".utf8))
+
+        // 6. Cross-flush BS overwrite assembly MUST still be caught via carriedVisiblePrefix!
+        #expect(streaming.scrub(Data("sk-prompt-secX".utf8)).isEmpty)
+        #expect(streaming.flushIdleSafePartial() == Data("sk-prompt-secX".utf8))
+        let tail = streaming.scrub(Data("\u{08}ret-445566\nclean-final\n".utf8))
+        #expect(!String(decoding: tail, as: UTF8.self).contains("445566"))
+        #expect(tail == Data("clean-final\n".utf8))
+    }
 }
 
 @Suite("Pre-Buffer Cursor Safety, Generation-Swap Drain & Agent Delta Scrubbing")
@@ -183,11 +266,13 @@ struct DroneTerminalScrubberIntegrationTests {
         }
     }
 
-    private struct RegistryTransform: DroneTerminalOutputTransforming {
+    private struct RegistryTransform: DroneTerminalOutputTransforming, DroneTerminalIdleFlushable {
         let streaming: DroneActiveStreamingScrubber
+        var hasPendingData: Bool { streaming.hasPendingData }
         func transform(_ data: Data) -> Data { streaming.scrub(data) }
         func refreshPolicy() -> Data { streaming.refreshPolicy() }
         func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
+        func flushIdleSafePartial() -> Data { streaming.flushIdleSafePartial() }
         func finish() -> Data { streaming.finish() }
     }
 
@@ -335,6 +420,67 @@ struct DroneTerminalScrubberIntegrationTests {
 
         try await engine.close(created.sessionID, pairingID: pairingID)
         await engine.shutdown()
+    }
+
+    @Test func terminalEngineUnscopedPromptHasZeroHoldAndScopedSecretSessionFlushesIdlePromptIn25ms() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drone-prompt-flush-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspace = root.appendingPathComponent("ws", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+
+        let workspaceID = UUID()
+        let pairingID = UUID()
+        let connectionID = UUID()
+
+        // 1. Unscoped terminal engine (no global outputTransformFactory) delivers prompts with 0 ms hold.
+        let unscoped = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("state-unscoped", isDirectory: true),
+            tmuxExecutable: "/usr/bin/true"
+        )
+        let plainSession = try await unscoped.createSimulatedSession(workspaceID: workspaceID, pairingID: pairingID)
+        _ = try await unscoped.attach(plainSession.sessionID, pairingID: pairingID, connectionID: connectionID, after: .zero)
+        try await unscoped.ingestPreBufferOutput(Data("user@mini % ".utf8), sessionID: plainSession.sessionID, pairingID: pairingID)
+        let immediatePage = try await unscoped.readOutput(plainSession.sessionID, pairingID: pairingID, connectionID: connectionID)
+        let immediateText = String(decoding: immediatePage.chunks.reduce(into: Data()) { $0.append($1.data) }, as: UTF8.self)
+        #expect(immediateText == "user@mini % ")
+        await unscoped.shutdown()
+
+        // 2. Scoped secret-bearing terminal flushes safe idle prompt within 25 ms while still redacting secrets.
+        let secret = "sk-idle-flush-secret-889900"
+        let registry = DroneActiveSecretScrubberRegistry()
+        registry.register(DroneSecretScrubber(secretValues: [secret], includeEncodedVariants: false), for: "secret-job")
+        let scoped = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("state-scoped", isDirectory: true),
+            tmuxExecutable: "/usr/bin/true",
+            outputTransformFactory: { _ in RegistryTransform(streaming: registry.makeStreamingSession()) }
+        )
+        let secretSession = try await scoped.createSimulatedSession(workspaceID: workspaceID, pairingID: pairingID)
+        _ = try await scoped.attach(secretSession.sessionID, pairingID: pairingID, connectionID: connectionID, after: .zero)
+        try await scoped.ingestPreBufferOutput(Data("agent> ".utf8), sessionID: secretSession.sessionID, pairingID: pairingID)
+
+        // Wait up to 500 ms for the 25 ms idle flush timer to deliver the prompt without any newline.
+        var promptReceived = ""
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        while ContinuousClock.now < deadline {
+            let page = try await scoped.readOutput(secretSession.sessionID, pairingID: pairingID, connectionID: connectionID)
+            promptReceived += String(decoding: page.chunks.reduce(into: Data()) { $0.append($1.data) }, as: UTF8.self)
+            if promptReceived.contains("agent> ") { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(promptReceived == "agent> ")
+
+        // Secret line following the flushed prompt is still stripped completely.
+        try await scoped.ingestPreBufferOutput(Data("leak=\(secret)\ndone\n".utf8), sessionID: secretSession.sessionID, pairingID: pairingID)
+        let afterPage = try await scoped.readOutput(secretSession.sessionID, pairingID: pairingID, connectionID: connectionID)
+        let afterText = String(decoding: afterPage.chunks.reduce(into: Data()) { $0.append($1.data) }, as: UTF8.self)
+        #expect(!afterText.contains(secret))
+        #expect(afterText == "done\n")
+        await scoped.shutdown()
     }
 
     @Test func agentSessionManagerScrubsOnlyNewlyAppendedScrollbackDeltasOnce() async throws {

@@ -10,8 +10,9 @@ import worker, { RendezvousRoom } from "../src/index";
 import { SignalingRoom } from "../src/signaling";
 
 // Mirrors the limits in src/index.ts and src/signaling.ts.
-const SOCKET_IDLE_MS = 2 * 60 * 1000;
-const SOCKET_LIFETIME_MS = 30 * 60 * 1000;
+const SOCKET_IDLE_MS = 10 * 60 * 1000;
+const SOCKET_LIFETIME_MS = 4 * 60 * 60 * 1000;
+const ATTACHMENT_PERSIST_INTERVAL_MS = 30_000;
 const PEER_TTL_MS = 5 * 60 * 1000;
 
 afterEach(async () => {
@@ -83,8 +84,6 @@ describe("AlarmSchedule", () => {
     const storage = new CountingStorage();
     const schedule = new AlarmSchedule(storage);
     await schedule.require(10_000);
-    // From alarm(): a later deadline must still be written, since the alarm
-    // that is running is about to be consumed.
     await schedule.replace(12_000);
     await schedule.require(12_500);
     expect(storage.sets).toEqual([10_000, 12_000]);
@@ -182,52 +181,76 @@ function editAttachments(
 }
 
 describe("relay expiry alarm", () => {
-  it("keeps the existing alarm through a sustained message burst", async () => {
+  it("keeps the existing alarm and skips per-frame serializeAttachment during a sustained burst", async () => {
     const { stub } = await openRoom(2);
     await runInDurableObject(stub, async (instance, state) => {
       const before = await state.storage.getAlarm();
       expect(before).not.toBeNull();
       const operations = countAlarmOperations(state.storage);
       const [sender] = state.getWebSockets();
-      const started = Date.now();
+      const serializeSpy = vi.spyOn(sender, "serializeAttachment");
+      const deserializeSpy = vi.spyOn(sender, "deserializeAttachment");
+
+      const started = (sender.deserializeAttachment() as Attachment).connectedAt;
+      deserializeSpy.mockClear();
+
       const clock = vi.spyOn(Date, "now");
-      let room = instance;
-      for (let index = 0; index < 50; index += 1) {
-        clock.mockReturnValue(started + index * 100);
-        // Drop all instance fields halfway through the bounded burst.
-        if (index === 25) room = new RendezvousRoom(state, env);
-        await room.webSocketMessage(sender, `message ${index}`);
+      const frame = new ArrayBuffer(128);
+      for (let index = 0; index < 250; index += 1) {
+        clock.mockReturnValue(started + index * 20);
+        await (instance as RendezvousRoom).webSocketMessage(sender, frame);
       }
-      expect((sender.deserializeAttachment() as Attachment).messageCount).toBe(50);
-      expect((sender.deserializeAttachment() as Attachment).lastActivityAt).toBe(
-        started + 4_900,
-      );
-      clock.mockRestore();
-      // The message path never touches the alarm: activity only moves the
-      // idle deadline later, and alarm() re-arms when the earlier one fires.
+      // Zero per-frame attachment serialization or deserialization during burst!
+      expect(serializeSpy).toHaveBeenCalledTimes(0);
+      expect(deserializeSpy).toHaveBeenCalledTimes(0);
       expect(operations.counts()).toEqual({ get: 0, set: 0, delete: 0 });
+
+      // Once >= 30s passes, a single periodic persistence flushes activity for hibernation recovery.
+      clock.mockReturnValue(started + ATTACHMENT_PERSIST_INTERVAL_MS);
+      await (instance as RendezvousRoom).webSocketMessage(sender, frame);
+      expect(serializeSpy).toHaveBeenCalledTimes(1);
+      expect((sender.deserializeAttachment() as Attachment).lastActivityAt).toBe(
+        started + ATTACHMENT_PERSIST_INTERVAL_MS,
+      );
+
+      // Post-hibernation reconstructed instance hydrates lazily once from attachment.
+      const reconstructed = new RendezvousRoom(state, env);
+      deserializeSpy.mockClear();
+      clock.mockReturnValue(started + ATTACHMENT_PERSIST_INTERVAL_MS + 1_000);
+      await reconstructed.webSocketMessage(sender, frame);
+      await reconstructed.webSocketMessage(sender, frame);
+      expect(deserializeSpy).toHaveBeenCalledTimes(1);
+
+      clock.mockRestore();
       operations.restore();
       expect(await state.storage.getAlarm()).toBe(before);
     });
   });
 
-  it("rearms an early retained alarm for the earliest live deadline", async () => {
+  it("rearms an early retained alarm from live in-memory activity and persists on alarm()", async () => {
     const { stub } = await openRoom(2);
     const early = Date.now() + 1_000;
-    await runInDurableObject(stub, async (_instance, state) => {
-      editAttachments(state, (attachment) => {
-        attachment.lastActivityAt = Date.now() + 30_000;
-      });
+    let movedActivity = 0;
+    await runInDurableObject(stub, async (instance, state) => {
+      const [sender, receiver] = state.getWebSockets();
+      movedActivity = Date.now() + 20_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(movedActivity);
+      // Both peers exchange a message within < 30s (in-memory only, not persisted yet).
+      await (instance as RendezvousRoom).webSocketMessage(sender, new ArrayBuffer(16));
+      await (instance as RendezvousRoom).webSocketMessage(receiver, new ArrayBuffer(16));
+      clock.mockRestore();
       await state.storage.setAlarm(early);
     });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     await runInDurableObject(stub, async (_instance, state) => {
       expect(state.getWebSockets()).toHaveLength(2);
+      // alarm() flushed dirty in-memory activity to attachments and rearmed.
       const required = Math.min(
         ...state
           .getWebSockets()
           .map((socket) => deadline(socket.deserializeAttachment() as Attachment)),
       );
+      expect(required).toBe(movedActivity + SOCKET_IDLE_MS);
       const alarm = await state.storage.getAlarm();
       expect(alarm).toBe(required);
       expect(alarm).toBeGreaterThan(early);
@@ -266,13 +289,13 @@ describe("relay expiry alarm", () => {
         relayed.push(event.data);
       });
     }
-    await runInDurableObject(stub, async (instance, state) => {
+    await runInDurableObject(stub, async (_instance, state) => {
       const [sender] = state.getWebSockets();
       const attachment = sender.deserializeAttachment() as Attachment;
       attachment.connectedAt = Date.now() - SOCKET_LIFETIME_MS;
       attachment.lastActivityAt = Date.now();
       sender.serializeAttachment(attachment);
-      await instance.webSocketMessage(sender, "late");
+      await new RendezvousRoom(state, env).webSocketMessage(sender, "late");
     });
     await expect(firstClose).resolves.toMatchObject({ code: 1008 });
     expect(relayed).not.toContain("late");
@@ -283,10 +306,11 @@ describe("relay expiry alarm", () => {
     const closed = closeEvent(clients[0]);
     await runInDurableObject(stub, async (instance, state) => {
       const [sender] = state.getWebSockets();
-      const attachment = sender.deserializeAttachment() as Attachment;
-      attachment.lastActivityAt = Date.now() - SOCKET_IDLE_MS;
-      sender.serializeAttachment(attachment);
-      await instance.webSocketMessage(sender, "late");
+      const clock = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(Date.now() + SOCKET_IDLE_MS + 1);
+      await (instance as RendezvousRoom).webSocketMessage(sender, "late");
+      clock.mockRestore();
     });
     await expect(closed).resolves.toMatchObject({ code: 1008 });
   });
@@ -337,7 +361,6 @@ describe("signaling cleanup alarm", () => {
           port: 45_001,
         });
       }
-      // Baseline before this change: 20 setAlarm calls for 20 refreshes.
       expect(operations.counts()).toEqual({ get: 0, set: 0, delete: 0 });
       operations.restore();
       expect(await state.storage.getAlarm()).toBe(first);

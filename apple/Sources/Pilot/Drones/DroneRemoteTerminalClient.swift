@@ -43,19 +43,24 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         }
     }
 
-    private var eventFeed: (id: UUID, continuation: AsyncThrowingStream<DroneWireEvent, Error>.Continuation)?
+    private var eventFeed: (
+        id: UUID,
+        transportGeneration: UInt64,
+        continuation: AsyncThrowingStream<DroneWireEvent, Error>.Continuation
+    )?
 
     func events(topics: [String], target: String? = nil) async throws -> AsyncThrowingStream<DroneWireEvent, Error> {
         guard !isClosed, eventFeed == nil, capabilities.contains(DroneProtocol.eventsCapability) else {
             throw DroneProtocolError.negotiationFailed
         }
+        let (activeConnection, generation) = try activeTransport()
         let id = UUID()
         let (stream, continuation) = AsyncThrowingStream<DroneWireEvent, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
-        eventFeed = (id, continuation)
+        eventFeed = (id, generation, continuation)
         continuation.onTermination = { [weak self] _ in Task { await self?.endEvents(id) } }
         do {
             let filter = DroneEventSubscriptionBody(topics: topics, target: target, cancel: false)
-            try await connection.send(DroneEnvelope(kind: .eventSubscribe, requestID: id, body: .eventSubscribe(filter)))
+            try await activeConnection.send(DroneEnvelope(kind: .eventSubscribe, requestID: id, body: .eventSubscribe(filter)))
         } catch {
             eventFeed = nil
             continuation.finish(throwing: error)
@@ -88,16 +93,70 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     private func endEvents(_ id: UUID) async {
         guard eventFeed?.id == id else { return }
         eventFeed = nil
+        guard let activeConnection = try? activeTransport().connection else { return }
         let cancel = DroneEventSubscriptionBody(topics: [], target: nil, cancel: true)
-        try? await connection.send(DroneEnvelope(kind: .eventSubscribe, requestID: id, body: .eventSubscribe(cancel)))
+        try? await activeConnection.send(DroneEnvelope(kind: .eventSubscribe, requestID: id, body: .eventSubscribe(cancel)))
     }
 
-    private let connection: any DroneConnection
-    private var requests: [UUID: CheckedContinuation<DroneEnvelope, any Error>] = [:]
+    private struct TransportSlot: Sendable {
+        var connection: any DroneConnection
+        var onClientURL: @MainActor @Sendable (UUID, URL) async -> Void
+        var generation: UInt64
+        var isSuspended: Bool
+    }
+
+    private let transportSlot: Mutex<TransportSlot>
+
+    private func activeTransport() throws -> (connection: any DroneConnection, generation: UInt64) {
+        try transportSlot.withLock { slot in
+            guard !slot.isSuspended else { throw DroneTransportError.disconnected }
+            return (slot.connection, slot.generation)
+        }
+    }
+
+    private final class RequestWaiter {
+        let transportGeneration: UInt64
+        private var result: Result<DroneEnvelope, any Error>?
+        private var continuation: CheckedContinuation<DroneEnvelope, any Error>?
+
+        init(transportGeneration: UInt64) {
+            self.transportGeneration = transportGeneration
+        }
+
+        var isResolved: Bool { result != nil }
+        var hasFailed: Bool {
+            if case .failure = result { return true }
+            return false
+        }
+
+        func resolve(_ value: Result<DroneEnvelope, any Error>) {
+            guard result == nil else { return }
+            result = value
+            if let continuation {
+                self.continuation = nil
+                continuation.resume(with: value)
+            }
+        }
+
+        func attach(_ continuation: CheckedContinuation<DroneEnvelope, any Error>) {
+            if let result {
+                continuation.resume(with: result)
+            } else {
+                self.continuation = continuation
+            }
+        }
+    }
+    private struct PipelinedRequest {
+        let requestID: UUID
+        let waiter: RequestWaiter
+        let deadline: Task<Void, Never>
+    }
+    private var requests: [UUID: RequestWaiter] = [:]
     private struct ToolReply {
         let token = UUID()
         let requestID: UUID
         let operationID: UUID
+        let transportGeneration: UInt64
         let continuation: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation
     }
     private var toolRequests: [UUID: ToolReply] = [:]
@@ -124,13 +183,18 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     private var resizeOperations: [UUID: ResizeOperation] = [:]
     nonisolated let supportsHalfClose: Bool
     nonisolated let takesPipeInputAhead: Bool
+    nonisolated let pipeInputWindowBytes: Int
     nonisolated let supportsWarmExec: Bool
     private struct WarmExecSubscription {
         let onOutput: @Sendable (DroneExecOutputBody) -> Void
         let onExit: @Sendable (DroneExecExitedBody) -> Void
         let onDisconnect: @Sendable () -> Void
     }
-    private var pendingWarmExecStarts: [UUID: WarmExecSubscription] = [:]
+    private struct PendingWarmExecStart {
+        let transportGeneration: UInt64
+        let subscription: WarmExecSubscription
+    }
+    private var pendingWarmExecStarts: [UUID: PendingWarmExecStart] = [:]
     private var warmExecSubscriptions: [UUID: WarmExecSubscription] = [:]
     private var flow = DronePipeFlow()
     private var pipeAdmissions: Set<UUID> = []
@@ -138,11 +202,8 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     /// Where each pipe's unanswered pieces start.
     private var unanswered: [UUID: Set<UInt64>] = [:]
 
-    private let onClientURL: @MainActor @Sendable (UUID, URL) async -> Void
-
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection,
          onClientURL: @escaping @MainActor @Sendable (UUID, URL) async -> Void = { _, _ in }) {
-        self.onClientURL = onClientURL
         capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
         supportsHalfClose = connection.peer.hello.capabilities.contains(DroneProtocol.pipeHalfCloseCapability)
@@ -150,9 +211,21 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         // Leases use the worker identity from the pinned connection's hello.
         authenticatedDroneID = connection.peer.hello.workerProfile?.identityID ?? droneID
         takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
+        if takesPipeInputAhead {
+            pipeInputWindowBytes = connection.peer.hello.capabilities.contains("flow.v1")
+                ? min(DroneLimits.maxPipeWindowBytes, DroneStreamCreditWindow.streamLimit)
+                : DroneLimits.maxPipeWindowBytes
+        } else {
+            pipeInputWindowBytes = 0
+        }
         supportsWarmExec = connection.peer.hello.capabilities.contains(DroneProtocol.execV1Capability)
         authenticatedControllerID = controllerID
-        self.connection = connection
+        transportSlot = Mutex(TransportSlot(
+            connection: connection,
+            onClientURL: onClientURL,
+            generation: 1,
+            isSuspended: false
+        ))
     }
 
     func fleetLease(permissions: [String]) async throws -> DroneToolLease {
@@ -213,7 +286,8 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
 
     func sendInput(_ data: Data, to reference: DroneTerminalSessionReference) async throws {
         try validate(reference)
-        try await connection.send(DroneEnvelope(
+        let activeConnection = try activeTransport().connection
+        try await activeConnection.send(DroneEnvelope(
             kind: .input,
             requestID: UUID(),
             sessionID: DroneSessionID(rawValue: reference.sessionID),
@@ -391,17 +465,29 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         guard toolRequests[requestID] == nil, toolRequests[operationID] == nil else {
             throw DroneProtocolError.invalidState
         }
+        let activeConnection: any DroneConnection
+        let generation: UInt64
+        do {
+            (activeConnection, generation) = try activeTransport()
+        } catch {
+            throw Self.toolError(error)
+        }
         let (stream, continuation) = AsyncThrowingStream<DroneEnvelope, any Error>.makeStream(
             bufferingPolicy: .bufferingOldest(128)
         )
-        let reply = ToolReply(requestID: requestID, operationID: operationID, continuation: continuation)
+        let reply = ToolReply(
+            requestID: requestID,
+            operationID: operationID,
+            transportGeneration: generation,
+            continuation: continuation
+        )
         toolRequests[requestID] = reply
         toolRequests[operationID] = reply
         continuation.onTermination = { [weak self, token = reply.token] _ in
             Task { await self?.removeToolReply(requestID, token: token) }
         }
         do {
-            try await connection.send(request)
+            try await activeConnection.send(request)
             try Task.checkCancellation()
             return stream
         } catch {
@@ -493,7 +579,8 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         if envelope.kind == .clientUrlOpen {
             guard !isClosed, capabilities.contains("portForward.v1"), let session = envelope.sessionID,
                   case .clientURL(let text) = envelope.body, let url = DroneBrowserURL.web(text) else { return }
-            Task { await onClientURL(session.rawValue, url) }
+            let handler = transportSlot.withLock { $0.onClientURL }
+            Task { await handler(session.rawValue, url) }
             return
         }
         guard !isClosed else { return }
@@ -564,24 +651,24 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         }
         if envelope.kind == .execStarted, let requestID = envelope.requestID, let sessionID = envelope.sessionID,
            let pending = pendingWarmExecStarts.removeValue(forKey: requestID) {
-            warmExecSubscriptions[sessionID.rawValue] = pending
+            warmExecSubscriptions[sessionID.rawValue] = pending.subscription
         }
         if envelope.kind == .error {
             if let requestID = envelope.requestID { pendingWarmExecStarts.removeValue(forKey: requestID) }
             guard let requestID = envelope.requestID,
-                  let continuation = requests.removeValue(forKey: requestID)
+                  let waiter = requests.removeValue(forKey: requestID)
             else { return }
             if case .error(let error) = envelope.body {
-                continuation.resume(throwing: DroneRemoteTerminalError.remote(code: error.code))
+                waiter.resolve(.failure(DroneRemoteTerminalError.remote(code: error.code)))
             } else {
-                continuation.resume(throwing: DroneTransportError.remoteRejected)
+                waiter.resolve(.failure(DroneTransportError.remoteRejected))
             }
             return
         }
         guard let requestID = envelope.requestID,
-              let continuation = requests.removeValue(forKey: requestID)
+              let waiter = requests.removeValue(forKey: requestID)
         else { return }
-        continuation.resume(returning: envelope)
+        waiter.resolve(.success(envelope))
     }
 
     // MARK: Pipes
@@ -682,7 +769,11 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     ) async throws -> (sessionID: DroneSessionID, started: DroneExecStartedBody) {
         guard supportsWarmExec else { throw DroneProtocolError.negotiationFailed }
         let requestID = UUID()
-        pendingWarmExecStarts[requestID] = WarmExecSubscription(onOutput: onOutput, onExit: onExit, onDisconnect: onDisconnect)
+        let generation = try activeTransport().generation
+        pendingWarmExecStarts[requestID] = PendingWarmExecStart(
+            transportGeneration: generation,
+            subscription: WarmExecSubscription(onOutput: onOutput, onExit: onExit, onDisconnect: onDisconnect)
+        )
         do {
             let response = try await request(kind: .execStart, body: .exec(.start(start)), requestID: requestID)
             guard response.kind == .execStarted, let sessionID = response.sessionID,
@@ -758,6 +849,7 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
 
     func closeRequests() {
         isClosed = true
+        transportSlot.withLock { $0.isSuspended = true }
         programStatuses.withLock { $0.removeAll() }
         eventFeed?.continuation.finish(throwing: DroneProtocolError.disconnected)
         eventFeed = nil
@@ -770,12 +862,12 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         pendingWarmExecStarts.removeAll()
         let droppedWarm = warmExecSubscriptions.values
         warmExecSubscriptions.removeAll()
-        for subscription in droppedPending { subscription.onDisconnect() }
+        for entry in droppedPending { entry.subscription.onDisconnect() }
         for subscription in droppedWarm { subscription.onDisconnect() }
-        let continuations = requests.values
+        let waiters = requests.values
         requests.removeAll()
-        for continuation in continuations {
-            continuation.resume(throwing: DroneTransportError.disconnected)
+        for waiter in waiters {
+            waiter.resolve(.failure(DroneTransportError.disconnected))
         }
         for (id, reply) in toolRequests where id == reply.requestID {
             reply.continuation.finish(throwing: DroneProtocolError.disconnected)
@@ -784,7 +876,7 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     }
 
     private func flushPendingAck(for sessionID: UUID, expectedToken: UUID? = nil) async {
-        guard !isClosed, var subscription = subscriptions[sessionID] else { return }
+        guard !isClosed, !isTransportSuspended, var subscription = subscriptions[sessionID] else { return }
         if let expectedToken, subscription.token != expectedToken { return }
         subscription.ackFlushTask?.cancel()
         subscription.ackFlushTask = nil
@@ -805,8 +897,10 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         sessionID: DroneSessionID,
         token: UUID
     ) async {
-        guard !isClosed, subscriptions[sessionID.rawValue]?.token == token else { return }
-        try? await connection.send(DroneEnvelope(
+        guard !isClosed, subscriptions[sessionID.rawValue]?.token == token,
+              let activeConnection = try? activeTransport().connection
+        else { return }
+        try? await activeConnection.send(DroneEnvelope(
             kind: .acknowledge,
             requestID: UUID(),
             sessionID: sessionID,
@@ -838,6 +932,7 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         submitted: (@Sendable (isolated DroneRemoteTerminalClient) -> Void)? = nil
     ) async throws -> DroneEnvelope {
         guard !isClosed else { throw DroneTransportError.disconnected }
+        let (activeConnection, generation) = try activeTransport()
         let deadline = Task {
             do { try await Task.sleep(for: timeout) } catch { return }
             failRequest(requestID, with: DroneTransportError.timedOut)
@@ -850,11 +945,13 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                requests[requestID] = continuation
+                let waiter = RequestWaiter(transportGeneration: generation)
+                waiter.attach(continuation)
+                requests[requestID] = waiter
                 sender = Task {
                     guard requests[requestID] != nil, !Task.isCancelled else { return }
                     do {
-                        try await connection.send(DroneEnvelope(
+                        try await activeConnection.send(DroneEnvelope(
                             kind: kind,
                             requestID: requestID,
                             sessionID: sessionID,
@@ -873,7 +970,133 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     }
 
     private func failRequest(_ id: UUID, with error: any Error) {
-        requests.removeValue(forKey: id)?.resume(throwing: error)
+        requests.removeValue(forKey: id)?.resolve(.failure(error))
+    }
+
+    private func submitPipelinedFileRequest(
+        _ kind: DroneMessageKind,
+        _ message: DroneFileTransferMessage,
+        session: DroneSessionID?,
+        timeout: Duration = .seconds(DroneLimits.requestTimeout)
+    ) async throws -> PipelinedRequest {
+        guard !isClosed else { throw DroneTransportError.disconnected }
+        try Task.checkCancellation()
+        let (activeConnection, generation) = try activeTransport()
+        let requestID = UUID()
+        let waiter = RequestWaiter(transportGeneration: generation)
+        requests[requestID] = waiter
+        do {
+            try await activeConnection.send(DroneEnvelope(
+                kind: kind,
+                requestID: requestID,
+                sessionID: session,
+                body: .transfer(message)
+            ))
+        } catch {
+            requests.removeValue(forKey: requestID)
+            waiter.resolve(.failure(error))
+            throw error
+        }
+        let deadline = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            failRequest(requestID, with: DroneTransportError.timedOut)
+        }
+        return PipelinedRequest(requestID: requestID, waiter: waiter, deadline: deadline)
+    }
+
+    private func awaitPipelinedFileRequest(
+        _ pending: PipelinedRequest,
+        session: DroneSessionID?
+    ) async throws -> DroneFileTransferMessage {
+        defer { pending.deadline.cancel() }
+        let requestID = pending.requestID
+        let reply: DroneEnvelope = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pending.waiter.attach(continuation)
+            }
+        } onCancel: {
+            Task { await self.failRequest(requestID, with: CancellationError()) }
+        }
+        guard reply.sessionID == session, reply.kind == .transferAck, case .transfer(let result) = reply.body else {
+            throw DroneProtocolError.malformedMessage
+        }
+        try reply.validateFileTransfer()
+        return result
+    }
+
+    private func cancelPipelinedRequest(_ pending: PipelinedRequest) {
+        pending.deadline.cancel()
+        failRequest(pending.requestID, with: CancellationError())
+    }
+}
+
+extension DroneRemoteTerminalClient {
+    nonisolated var transportGeneration: UInt64 {
+        transportSlot.withLock { $0.generation }
+    }
+
+    nonisolated var isTransportSuspended: Bool {
+        transportSlot.withLock { $0.isSuspended }
+    }
+
+    /// Atomically swaps the underlying transport connection in place for a `sessionResume.v1`
+    /// reconnect while preserving this client instance and all registered terminal, pipe,
+    /// warm-exec, and program-status subscriptions so zero early resumed `.output` bytes are dropped.
+    @discardableResult
+    nonisolated func swapConnection(
+        _ newConnection: any DroneConnection,
+        onClientURL: (@MainActor @Sendable (UUID, URL) async -> Void)? = nil
+    ) -> UInt64 {
+        transportSlot.withLock { slot in
+            slot.connection = newConnection
+            if let onClientURL { slot.onClientURL = onClientURL }
+            slot.generation &+= 1
+            slot.isSuspended = false
+            return slot.generation
+        }
+    }
+
+    /// Marks the active transport temporarily suspended during a brief `sessionResume.v1`
+    /// reconnect without closing the client or tearing down registered output subscriptions.
+    @discardableResult
+    nonisolated func suspendTransport() -> UInt64 {
+        transportSlot.withLock { slot in
+            slot.generation &+= 1
+            slot.isSuspended = true
+            return slot.generation
+        }
+    }
+
+    /// Fails only stale in-flight request waiters, tool streams, pending warm-exec starts,
+    /// and event feeds tied to transport generations older than `generation`, while keeping
+    /// all live terminal, pipe, warm-exec, and program-status subscriptions intact.
+    func reconcileTransportSwap(generation: UInt64) async {
+        guard !isClosed else { return }
+        if let feed = eventFeed, feed.transportGeneration < generation {
+            eventFeed = nil
+            feed.continuation.finish(throwing: DroneProtocolError.disconnected)
+        }
+        wakeSenders()
+        for id in requests.compactMap({ $0.value.transportGeneration < generation ? $0.key : nil }) {
+            requests.removeValue(forKey: id)?.resolve(.failure(DroneTransportError.disconnected))
+            snapshotRequests.removeValue(forKey: id)
+        }
+        for id in pendingWarmExecStarts.compactMap({ $0.value.transportGeneration < generation ? $0.key : nil }) {
+            pendingWarmExecStarts.removeValue(forKey: id)?.subscription.onDisconnect()
+        }
+        let staleToolReplies = toolRequests.compactMap { id, reply in
+            (id == reply.requestID && reply.transportGeneration < generation) ? reply : nil
+        }
+        for reply in staleToolReplies {
+            removeToolReply(reply.requestID, token: reply.token)
+            reply.continuation.finish(throwing: DroneProtocolError.disconnected)
+        }
+        if !isTransportSuspended {
+            for sessionID in subscriptions.compactMap({ $0.value.pendingAckCursor != nil ? $0.key : nil }) {
+                await flushPendingAck(for: sessionID)
+            }
+        }
     }
 }
 
@@ -952,6 +1175,10 @@ extension DroneRemoteTerminalClient {
         return try await streamUpload(file: file, size: info.st_size, id: id, session: nil, progress: progress)
     }
 
+    private static let transferPipelineWindow = 8
+    private static let transferChunkBytes = 256 * 1024
+    private static let maxTransferBytes: Int64 = 2 * 1024 * 1024 * 1024
+
     func downloadWorkspaceFile(
         _ relativePath: String, to destination: URL, workspace: String? = nil, expectedBytes: Int64,
         progress: @escaping @Sendable (Int, Int) -> Void
@@ -968,34 +1195,74 @@ extension DroneRemoteTerminalClient {
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var published = false
+        var inFlight: [(offset: Int64, pending: PipelinedRequest)] = []
+        inFlight.reserveCapacity(Self.transferPipelineWindow)
         defer {
+            for item in inFlight { cancelPipelinedRequest(item.pending) }
+            inFlight.removeAll()
             try? handle.close()
             if !published { try? FileManager.default.removeItem(at: temporary) }
         }
-        var offset: Int64 = 0
+        var writtenOffset: Int64 = 0
+        var nextRequestOffset: Int64 = 0
         var hash = SHA256()
-        let chunkLimit = 256 * 1024
-        progress(0, Int(min(Int64(Int.max), max(0, expectedBytes))))
+        let chunkLimit = Self.transferChunkBytes
+        let chunkLimit64 = Int64(chunkLimit)
+        var windowLimit = Self.transferPipelineWindow
+        let clampedExpected = max(0, min(expectedBytes, Self.maxTransferBytes))
+        progress(0, Int(min(Int64(Int.max), clampedExpected)))
+
+        func shouldIssueNextRead() -> Bool {
+            guard inFlight.count < windowLimit, inFlight.first?.pending.waiter.hasFailed != true else { return false }
+            if nextRequestOffset == 0 { return true }
+            if clampedExpected > 0 && nextRequestOffset < clampedExpected { return true }
+            return inFlight.isEmpty
+        }
+
         while true {
-            try Task.checkCancellation()
-            let reply = try await fileRequest(
-                .transferOpen,
-                .read(workspace: workspace, relativePath: relativePath, offset: offset, maxBytes: chunkLimit),
-                session: nil
-            )
-            guard case .readData(let repliedOffset, let data, let eof) = reply, repliedOffset == offset else {
+            while shouldIssueNextRead() {
+                try Task.checkCancellation()
+                guard nextRequestOffset <= Self.maxTransferBytes else { throw DroneProtocolError.resourceLimit }
+                let requestOffset = nextRequestOffset
+                let pending = try await submitPipelinedFileRequest(
+                    .transferOpen,
+                    .read(workspace: workspace, relativePath: relativePath, offset: requestOffset, maxBytes: chunkLimit),
+                    session: nil
+                )
+                inFlight.append((offset: requestOffset, pending: pending))
+                nextRequestOffset += chunkLimit64
+            }
+            guard !inFlight.isEmpty else { break }
+            let oldest = inFlight.removeFirst()
+            let reply = try await awaitPipelinedFileRequest(oldest.pending, session: nil)
+            guard case .readData(let repliedOffset, let data, let eof) = reply,
+                  repliedOffset == oldest.offset, repliedOffset == writtenOffset else {
                 throw DroneProtocolError.malformedMessage
             }
             if !data.isEmpty {
-                guard offset <= 2 * 1024 * 1024 * 1024 - Int64(data.count) else { throw DroneProtocolError.resourceLimit }
+                guard writtenOffset <= Self.maxTransferBytes - Int64(data.count) else {
+                    throw DroneProtocolError.resourceLimit
+                }
                 try handle.write(contentsOf: data)
                 hash.update(data: data)
-                offset += Int64(data.count)
-                progress(Int(min(Int64(Int.max), offset)), Int(min(Int64(Int.max), max(expectedBytes, offset))))
+                writtenOffset += Int64(data.count)
+                progress(Int(min(Int64(Int.max), writtenOffset)), Int(min(Int64(Int.max), max(expectedBytes, writtenOffset))))
             }
             if eof { break }
             guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
+            if data.count < chunkLimit {
+                // Short non-EOF read: discard speculative requests past the actual read boundary
+                // and continue sequentially from the exact written offset.
+                for item in inFlight { cancelPipelinedRequest(item.pending) }
+                inFlight.removeAll()
+                nextRequestOffset = writtenOffset
+                windowLimit = 1
+            } else if inFlight.isEmpty && nextRequestOffset != writtenOffset {
+                nextRequestOffset = writtenOffset
+            }
         }
+        for item in inFlight { cancelPipelinedRequest(item.pending) }
+        inFlight.removeAll()
         try handle.synchronize()
         try handle.close()
         try Task.checkCancellation()
@@ -1008,24 +1275,54 @@ extension DroneRemoteTerminalClient {
         }
         published = true
         let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        return (offset, digest)
+        return (writtenOffset, digest)
     }
 
     private func streamUpload(
         file: FileHandle, size: Int64, id: UUID, session: DroneSessionID?,
         progress: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> String {
+        var inFlight: [(pending: PipelinedRequest, expectedEnd: Int64)] = []
+        inFlight.reserveCapacity(Self.transferPipelineWindow)
         do {
             var hash = SHA256()
             var offset: Int64 = 0
-            while let data = try file.read(upToCount: 256 * 1024), !data.isEmpty {
-                try Task.checkCancellation()
-                guard offset + Int64(data.count) <= size else { throw DroneProtocolError.resourceLimit }
-                let reply = try await fileRequest(.transferChunk, .chunk(id: id, offset: offset, data: data), session: session)
-                offset += Int64(data.count)
-                guard case .ack(id, offset, nil) = reply else { throw DroneProtocolError.malformedMessage }
-                hash.update(data: data)
-                progress(Int(offset), Int(size))
+            var eofReached = false
+            while !eofReached || !inFlight.isEmpty {
+                while !eofReached && inFlight.count < Self.transferPipelineWindow
+                        && inFlight.first?.pending.waiter.hasFailed != true {
+                    try Task.checkCancellation()
+                    guard let data = try file.read(upToCount: Self.transferChunkBytes), !data.isEmpty else {
+                        eofReached = true
+                        break
+                    }
+                    guard offset + Int64(data.count) <= size else { throw DroneProtocolError.resourceLimit }
+                    let chunkOffset = offset
+                    let nextOffset = offset + Int64(data.count)
+                    hash.update(data: data)
+                    let pending = try await submitPipelinedFileRequest(
+                        .transferChunk,
+                        .chunk(id: id, offset: chunkOffset, data: data),
+                        session: session
+                    )
+                    offset = nextOffset
+                    inFlight.append((pending: pending, expectedEnd: nextOffset))
+                }
+                guard !inFlight.isEmpty else { break }
+                let oldest = inFlight.removeFirst()
+                let reply = try await awaitPipelinedFileRequest(oldest.pending, session: session)
+                guard case .ack(id, oldest.expectedEnd, nil) = reply else {
+                    throw DroneProtocolError.malformedMessage
+                }
+                progress(Int(oldest.expectedEnd), Int(size))
+                while let next = inFlight.first, next.pending.waiter.isResolved {
+                    let ready = inFlight.removeFirst()
+                    let readyReply = try await awaitPipelinedFileRequest(ready.pending, session: session)
+                    guard case .ack(id, ready.expectedEnd, nil) = readyReply else {
+                        throw DroneProtocolError.malformedMessage
+                    }
+                    progress(Int(ready.expectedEnd), Int(size))
+                }
             }
             guard offset == size else { throw DroneProtocolError.malformedMessage }
             try Task.checkCancellation()
@@ -1036,6 +1333,8 @@ extension DroneRemoteTerminalClient {
             }
             return path
         } catch {
+            for item in inFlight { cancelPipelinedRequest(item.pending) }
+            inFlight.removeAll()
             let cancel = Task { try? await self.fileRequest(.transferCancel, .cancel(id: id), session: session) }
             _ = await cancel.value
             throw error

@@ -1,3 +1,5 @@
+import AVFoundation
+import CoreMedia
 import Foundation
 import PencilKit
 import Testing
@@ -206,5 +208,182 @@ struct CopilotAnnotationMirrorWiringTests {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return condition()
+    }
+}
+
+private final class FakeMirrorVideoRenderer: MirrorVideoRenderer, @unchecked Sendable {
+    var status: AVQueuedSampleBufferRenderingStatus = .rendering
+    var error: (any Error)?
+    var isReadyForMoreMediaData = true
+    var requiresFlushToResumeDecoding = false
+    private(set) var flushCount = 0
+    private(set) var removeImageFlushCount = 0
+    private(set) var enqueuedCount = 0
+
+    func flush() {
+        flushCount += 1
+        requiresFlushToResumeDecoding = false
+        if status == .failed { status = .rendering }
+    }
+
+    func flushRemovingDisplayedImage() {
+        removeImageFlushCount += 1
+    }
+
+    func enqueue(_ sampleBuffer: CMSampleBuffer) {
+        enqueuedCount += 1
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+}
+
+@Suite("HEVC mirror renderer recovery", .serialized)
+@MainActor
+struct HEVCMirrorRendererTests {
+    private func makeTestConfiguration() -> FrameLink.VideoConfiguration {
+        let sets = MirrorModel.hevc444ProbeParameterSets
+        return FrameLink.VideoConfiguration(
+            width: 64,
+            height: 64,
+            chroma: .yuv444,
+            vps: sets.vps,
+            sps: sets.sps,
+            pps: sets.pps
+        )
+    }
+
+    private func makeRenderer() -> (HEVCMirrorRenderer, FakeMirrorVideoRenderer, AtomicCounter) {
+        let renderer = HEVCMirrorRenderer()
+        let fake = FakeMirrorVideoRenderer()
+        let decodeFailures = AtomicCounter()
+        renderer.attach(
+            renderer: fake,
+            onDecodeFailure: { decodeFailures.increment() },
+            onVideoSizeChanged: { _ in }
+        )
+        renderer.handleConfiguration(makeTestConfiguration())
+        renderer.drainForTesting()
+        return (renderer, fake, decodeFailures)
+    }
+
+    @Test("frameID gap on P-frame requests a keyframe and gates until the next IDR")
+    func frameIDGapRequestsKeyframe() {
+        let (renderer, fake, failures) = makeRenderer()
+        let bytes = Data([0x00, 0x00, 0x00, 0x02, 0x26, 0x01])
+
+        renderer.handleSample(.init(frameID: 1, isKeyFrame: true, data: bytes))
+        renderer.handleSample(.init(frameID: 2, isKeyFrame: false, data: bytes))
+        // Frame 3 was dropped; frame 4 is an unreferenceable P-frame.
+        renderer.handleSample(.init(frameID: 4, isKeyFrame: false, data: bytes))
+        renderer.handleSample(.init(frameID: 5, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+
+        #expect(fake.enqueuedCount == 2)
+        #expect(failures.value == 1)
+
+        // Recovery IDR arrives and immediately resumes decoding.
+        renderer.handleSample(.init(frameID: 6, isKeyFrame: true, data: bytes))
+        renderer.handleSample(.init(frameID: 7, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+
+        #expect(fake.enqueuedCount == 4)
+        #expect(failures.value == 1)
+    }
+
+    @Test("Backpressure drop on P-frame requests an immediate keyframe instead of stalling")
+    func backpressureRequestsKeyframe() {
+        let (renderer, fake, failures) = makeRenderer()
+        let bytes = Data([0x00, 0x00, 0x00, 0x02, 0x26, 0x01])
+
+        renderer.handleSample(.init(frameID: 1, isKeyFrame: true, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.enqueuedCount == 1)
+
+        fake.isReadyForMoreMediaData = false
+        renderer.handleSample(.init(frameID: 2, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.enqueuedCount == 1)
+        #expect(failures.value == 1)
+
+        // Subsequent P-frames stay gated even after readiness returns until an IDR arrives.
+        fake.isReadyForMoreMediaData = true
+        renderer.handleSample(.init(frameID: 3, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.enqueuedCount == 1)
+
+        renderer.handleSample(.init(frameID: 4, isKeyFrame: true, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.enqueuedCount == 2)
+    }
+
+    @Test("requiresFlushToResumeDecoding flushes cleanly and recovers")
+    func requiresFlushToResumeDecodingFlushes() {
+        let (renderer, fake, failures) = makeRenderer()
+        let bytes = Data([0x00, 0x00, 0x00, 0x02, 0x26, 0x01])
+
+        renderer.handleSample(.init(frameID: 1, isKeyFrame: true, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.enqueuedCount == 1)
+
+        fake.requiresFlushToResumeDecoding = true
+        renderer.handleSample(.init(frameID: 2, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+
+        #expect(fake.flushCount == 1)
+        #expect(!fake.requiresFlushToResumeDecoding)
+        #expect(failures.value == 1)
+        #expect(fake.enqueuedCount == 1)
+
+        // If an IDR arrives while requiresFlushToResumeDecoding is set, it
+        // flushes and decodes that IDR immediately without stalling.
+        fake.requiresFlushToResumeDecoding = true
+        renderer.handleSample(.init(frameID: 3, isKeyFrame: true, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.flushCount == 2)
+        #expect(fake.enqueuedCount == 2)
+        #expect(failures.value == 1)
+    }
+
+    @Test("reset() clears frameID tracking and awaitingKeyframe across reconnects")
+    func resetClearsSessionStateAcrossReconnect() {
+        let (renderer, fake, failures) = makeRenderer()
+        let bytes = Data([0x00, 0x00, 0x00, 0x02, 0x26, 0x01])
+
+        renderer.handleSample(.init(frameID: 50, isKeyFrame: true, data: bytes))
+        renderer.handleSample(.init(frameID: 51, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+        #expect(fake.enqueuedCount == 2)
+
+        renderer.reset()
+        renderer.handleConfiguration(makeTestConfiguration())
+        // Reconnected Pilot starts from frameID 0; must not trigger a false gap.
+        renderer.handleSample(.init(frameID: 0, isKeyFrame: true, data: bytes))
+        renderer.handleSample(.init(frameID: 1, isKeyFrame: false, data: bytes))
+        renderer.drainForTesting()
+
+        #expect(fake.flushCount >= 1)
+        #expect(fake.enqueuedCount == 4)
+        #expect(failures.value == 0)
+        let snapshot = renderer.takeFeedbackSnapshot()
+        #expect(snapshot?.lossPct == 0)
+    }
+
+    @Test("HEVC 4:4:4 probe parameter sets form a valid format description and Simulator falls back to false")
+    func hevc444ProbeIsValidAndSafeOnSimulator() {
+        let sets = MirrorModel.hevc444ProbeParameterSets
+        let desc = HEVCMirrorRenderer.makeFormatDescription(vps: sets.vps, sps: sets.sps, pps: sets.pps)
+        #expect(desc != nil)
+        #if targetEnvironment(simulator)
+        #expect(!MirrorModel.supportsHEVC444Decode())
+        #endif
     }
 }

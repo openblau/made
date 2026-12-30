@@ -127,18 +127,130 @@ enum WalkiePaneSnapshotBuilder {
         }
     }
 
-    static func detailSnapshot(for workspace: Workspace) -> WorkspaceDetailSnapshot {
+    /// Lightweight main-actor capture that scrapes raw terminal output ONLY
+    /// for the single focused pane so ANSI/BiDi stripping runs off `@MainActor`.
+    struct RawDetailCapture: Sendable {
+        let workspaceID: UUID
+        let workspaceName: String
+        let selectedPaneID: UUID?
+        let basePanes: [PaneSnapshot]
+        let focusedTerminalIndex: Int?
+        let rawTerminalText: String?
+    }
+
+    static func detailSnapshot(
+        for workspace: Workspace,
+        focusedPaneID: UUID? = nil,
+        terminalContents: (Pane) -> String? = { $0.terminalSession.visibleContents() }
+    ) -> WorkspaceDetailSnapshot {
+        let capture = captureForDetail(
+            for: workspace,
+            focusedPaneID: focusedPaneID,
+            terminalContents: terminalContents
+        )
+        return materialize(capture)
+    }
+
+    /// Captures pane metadata and reads heavy content (`visibleContents()`,
+    /// agent chat transcript, editor preview) ONLY for the single focused pane.
+    static func captureForDetail(
+        for workspace: Workspace,
+        focusedPaneID: UUID? = nil,
+        terminalContents: (Pane) -> String? = { $0.terminalSession.visibleContents() }
+    ) -> RawDetailCapture {
         let panes = Array(workspace.sortedPanes.prefix(maxPanes))
         let numbered = numberedTitles(for: panes)
-        let snapshots = zip(panes, numbered).map { pane, title in
-            paneSnapshot(for: pane, title: title)
+        let targetPaneID = resolvedFocusedPaneID(
+            requested: focusedPaneID,
+            workspaceSelected: workspace.selectedPaneID,
+            panes: panes
+        )
+        var snapshots: [PaneSnapshot] = []
+        snapshots.reserveCapacity(panes.count)
+        var focusedTerminalIndex: Int?
+        var rawTerminalText: String?
+
+        for (index, (pane, title)) in zip(panes, numbered).enumerated() {
+            let isFocused = pane.id == targetPaneID
+            if isFocused, pane.kind == .terminal {
+                focusedTerminalIndex = index
+                rawTerminalText = terminalContents(pane)
+                snapshots.append(paneSnapshot(for: pane, title: title, includeHeavyContent: false))
+            } else {
+                snapshots.append(paneSnapshot(for: pane, title: title, includeHeavyContent: isFocused))
+            }
         }
-        return WorkspaceDetailSnapshot(
+
+        return RawDetailCapture(
             workspaceID: workspace.id,
             workspaceName: workspace.name,
             selectedPaneID: workspace.selectedPaneID,
-            panes: snapshots
+            basePanes: snapshots,
+            focusedTerminalIndex: focusedTerminalIndex,
+            rawTerminalText: rawTerminalText
         )
+    }
+
+    /// Runs ANSI/BiDi stripping and UTF-8 bounding off `@MainActor` for the
+    /// single focused terminal pane, then assembles the bounded snapshot.
+    nonisolated static func materialize(_ capture: RawDetailCapture) -> WorkspaceDetailSnapshot {
+        var panes = capture.basePanes
+        if let index = capture.focusedTerminalIndex,
+           panes.indices.contains(index),
+           let raw = capture.rawTerminalText {
+            panes[index].terminalText = boundedTerminalText(raw)
+        }
+        return WorkspaceDetailSnapshot(
+            workspaceID: capture.workspaceID,
+            workspaceName: capture.workspaceName,
+            selectedPaneID: capture.selectedPaneID,
+            panes: panes
+        )
+    }
+
+    /// Produces a minimal delta update when only a subset of panes changed
+    /// within the same workspace pane list, or `nil` when nothing changed.
+    nonisolated static func diffDetailSnapshot(
+        from previous: WorkspaceDetailSnapshot?,
+        to next: WorkspaceDetailSnapshot,
+        force: Bool
+    ) -> WorkspaceDetailSnapshot? {
+        guard force || previous != next else { return nil }
+        guard !force,
+              let previous,
+              previous.workspaceID == next.workspaceID,
+              previous.panes.count > 1,
+              previous.panes.count == next.panes.count,
+              zip(previous.panes, next.panes).allSatisfy({ $0.id == $1.id }) else {
+            return next
+        }
+        let changedPanes = zip(previous.panes, next.panes).compactMap { old, new in
+            old == new ? nil : new
+        }
+        if !changedPanes.isEmpty, changedPanes.count < next.panes.count {
+            return WorkspaceDetailSnapshot(
+                workspaceID: next.workspaceID,
+                workspaceName: next.workspaceName,
+                selectedPaneID: next.selectedPaneID,
+                panes: changedPanes,
+                isDelta: true
+            )
+        }
+        return next
+    }
+
+    private static func resolvedFocusedPaneID(
+        requested: UUID?,
+        workspaceSelected: UUID?,
+        panes: [Pane]
+    ) -> UUID? {
+        if let requested, panes.contains(where: { $0.id == requested }) {
+            return requested
+        }
+        if let workspaceSelected, panes.contains(where: { $0.id == workspaceSelected }) {
+            return workspaceSelected
+        }
+        return panes.first?.id
     }
 
     static func remoteDesktopTabSummaries(
@@ -351,12 +463,17 @@ enum WalkiePaneSnapshotBuilder {
         }
     }
 
-    private static func paneSnapshot(for pane: Pane, title: String) -> PaneSnapshot {
+    private static func paneSnapshot(
+        for pane: Pane,
+        title: String,
+        includeHeavyContent: Bool
+    ) -> PaneSnapshot {
         let meta = paneMetadata(for: pane)
         switch pane.kind {
         case .terminal:
-            let raw = pane.terminalSession.visibleContents()
-            let terminalText = raw.map { boundedTerminalText($0) }
+            let terminalText = includeHeavyContent
+                ? pane.terminalSession.visibleContents().map { boundedTerminalText($0) }
+                : nil
             let location: String? = if pane.terminalDestination.kind == .drone {
                 pane.terminalDestination.droneName.map { "Drone · \($0)" } ?? "Drone"
             } else {
@@ -379,7 +496,7 @@ enum WalkiePaneSnapshotBuilder {
 
         case .agentChat:
             let session = AgentChatRegistry.shared.existingSession(for: pane.id)
-            let messages = session.map { agentMessages(from: $0) }
+            let messages = includeHeavyContent ? session.map { agentMessages(from: $0) } : nil
             return PaneSnapshot(
                 id: pane.id,
                 kind: .agentChat,
@@ -415,7 +532,9 @@ enum WalkiePaneSnapshotBuilder {
 
         case .editor:
             let path = pane.editorState?.filePath ?? ""
-            let preview = path.isEmpty ? nil : WalkieEditorPreviewCache.shared.preview(forPath: path)
+            let preview = (includeHeavyContent && !path.isEmpty)
+                ? WalkieEditorPreviewCache.shared.preview(forPath: path)
+                : nil
             return PaneSnapshot(
                 id: pane.id,
                 kind: .editor,
@@ -684,7 +803,11 @@ extension WorkspaceStore {
         isRemoteDesktopMode ? Self.remoteDesktopWorkspaceID : selectedWorkspaceID
     }
 
-    func walkieDetailSnapshot(for workspaceID: UUID) -> WorkspaceDetailSnapshot? {
+    func walkieDetailSnapshot(
+        for workspaceID: UUID,
+        focusedPaneID: UUID? = nil,
+        terminalContents: (Pane) -> String? = { $0.terminalSession.visibleContents() }
+    ) -> WorkspaceDetailSnapshot? {
         if workspaceID == Self.remoteDesktopWorkspaceID {
             guard isSidebarFeatureVisible(.remoteDesktop) else { return nil }
             return WalkiePaneSnapshotBuilder.remoteDesktopDetailSnapshot(
@@ -693,7 +816,23 @@ extension WorkspaceStore {
             )
         }
         guard let workspace = workspaces.first(where: { $0.id == workspaceID }) else { return nil }
-        return WalkiePaneSnapshotBuilder.detailSnapshot(for: workspace)
+        return WalkiePaneSnapshotBuilder.detailSnapshot(
+            for: workspace,
+            focusedPaneID: focusedPaneID,
+            terminalContents: terminalContents
+        )
+    }
+
+    func captureWalkieDetail(
+        for workspaceID: UUID,
+        focusedPaneID: UUID? = nil
+    ) -> WalkiePaneSnapshotBuilder.RawDetailCapture? {
+        guard workspaceID != Self.remoteDesktopWorkspaceID,
+              let workspace = workspaces.first(where: { $0.id == workspaceID }) else { return nil }
+        return WalkiePaneSnapshotBuilder.captureForDetail(
+            for: workspace,
+            focusedPaneID: focusedPaneID
+        )
     }
 
     @discardableResult

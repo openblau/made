@@ -74,10 +74,18 @@ struct TabSummary: Identifiable, Codable, Sendable, Hashable {
     }
 }
 
-/// Tells Pilot which workspace Walkie has drilled into so Pilot streams
-/// bounded live pane snapshots only while that view is active.
+/// Tells Pilot which workspace (and focused pane) Walkie has drilled into so
+/// Pilot streams bounded live snapshots only while that view is active.
 struct ObserveWorkspace: Codable, Sendable, Equatable {
     let workspaceID: UUID?
+    /// Optional focused pane within `workspaceID` so Pilot only scrapes and
+    /// streams terminal/chat/editor content for the single visible pane.
+    var focusedPaneID: UUID?
+
+    init(workspaceID: UUID?, focusedPaneID: UUID? = nil) {
+        self.workspaceID = workspaceID
+        self.focusedPaneID = focusedPaneID
+    }
 }
 
 struct WalkieAgentMessage: Identifiable, Codable, Sendable, Hashable {
@@ -175,6 +183,23 @@ struct WorkspaceDetailSnapshot: Codable, Sendable, Hashable {
     let workspaceName: String
     let selectedPaneID: UUID?
     let panes: [PaneSnapshot]
+    /// When `true`, `panes` contains only updated pane(s) to merge into
+    /// Walkie's existing detail snapshot for `workspaceID`.
+    var isDelta: Bool?
+
+    init(
+        workspaceID: UUID,
+        workspaceName: String,
+        selectedPaneID: UUID?,
+        panes: [PaneSnapshot],
+        isDelta: Bool? = nil
+    ) {
+        self.workspaceID = workspaceID
+        self.workspaceName = workspaceName
+        self.selectedPaneID = selectedPaneID
+        self.panes = panes
+        self.isDelta = isDelta
+    }
 }
 
 enum VoiceRecordControl: String, Codable, Sendable {
@@ -222,6 +247,7 @@ enum SyncMessage: Codable, Sendable {
     case selectTab(SelectTab)
     case deviceStatus(DeviceStatus)
     case mouseMove(MouseMove)
+    case mouseScroll(MouseScroll)
     case mouseClick(MouseClick)
     case voiceRecord(VoiceRecordCommand)
     case transcribedSpeech(TranscribedSpeech)
@@ -240,56 +266,139 @@ enum SyncMessage: Codable, Sendable {
     case workspaceDetail(WorkspaceDetailSnapshot)
 
     private static let compactMouseMoveTag: UInt8 = 0x01
-    private static let compactMouseMoveBytes = 1 + 4 + 4
+    private static let compactMouseScrollTag: UInt8 = 0x02
+    private static let compactMouseClickTag: UInt8 = 0x03
+    private static let compactTerminalInputTag: UInt8 = 0x04
+    private static let compactVectorBytes = 1 + 4 + 4
+    private static let compactClickBytes = 2
+    private static let compactTerminalInputBytes = 2
+    private static let terminalInputEnterCode: UInt8 = 0x01
 
-    /// Wire encoding that uses a 9-byte binary representation for high-frequency
-    /// 125 Hz `.mouseMove` frames (`0x01 | dx Float32 BE | dy Float32 BE`) and
-    /// standard JSON for every other case.
+    /// Wire encoding that uses compact binary tags for high-frequency pointer
+    /// and input frames (`0x01` `.mouseMove`, `0x02` `.mouseScroll`,
+    /// `0x03` `.mouseClick`, `0x04` `.terminalInput`) and standard JSON for
+    /// every other case.
     func encodeWire(using encoder: JSONEncoder) throws -> Data {
-        if case .mouseMove(let move) = self {
-            guard move.dx.isFinite, move.dy.isFinite else {
-                throw EncodingError.invalidValue(
-                    move,
-                    .init(codingPath: [], debugDescription: "Non-finite mouse delta")
-                )
+        switch self {
+        case .mouseMove(let move):
+            return try Self.encodeCompactVector(
+                tag: Self.compactMouseMoveTag,
+                dx: move.dx,
+                dy: move.dy,
+                value: move,
+                description: "Non-finite mouse delta"
+            )
+        case .mouseScroll(let scroll):
+            return try Self.encodeCompactVector(
+                tag: Self.compactMouseScrollTag,
+                dx: scroll.dx,
+                dy: scroll.dy,
+                value: scroll,
+                description: "Non-finite scroll delta"
+            )
+        case .mouseClick(let click):
+            if let button = UInt8(exactly: click.button) {
+                return Data([Self.compactMouseClickTag, button])
             }
-            var data = Data(capacity: Self.compactMouseMoveBytes)
-            data.append(Self.compactMouseMoveTag)
-            var dx = move.dx.bitPattern.bigEndian
-            var dy = move.dy.bitPattern.bigEndian
-            withUnsafeBytes(of: &dx) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &dy) { data.append(contentsOf: $0) }
-            return data
+            return try encoder.encode(self)
+        case .terminalInput(let input):
+            switch input {
+            case .enter:
+                return Data([Self.compactTerminalInputTag, Self.terminalInputEnterCode])
+            }
+        default:
+            return try encoder.encode(self)
         }
-        return try encoder.encode(self)
     }
 
-    /// Decodes either the 9-byte compact `.mouseMove` format (`0x01`) or a
-    /// standard JSON `SyncMessage` (`0x7B`).
+    /// Decodes either a compact binary tag (`0x01`–`0x04`) or a standard JSON
+    /// `SyncMessage` (`0x7B`) for full backwards compatibility.
     static func decodeWire(_ data: Data, using decoder: JSONDecoder) throws -> SyncMessage {
-        if data.count == Self.compactMouseMoveBytes,
-           data.first == Self.compactMouseMoveTag {
-            let (dxBits, dyBits) = data.withUnsafeBytes { raw -> (UInt32, UInt32) in
-                var dx: UInt32 = 0
-                var dy: UInt32 = 0
-                withUnsafeMutableBytes(of: &dx) { dst in
-                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[1..<5]))
-                }
-                withUnsafeMutableBytes(of: &dy) { dst in
-                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[5..<9]))
-                }
-                return (UInt32(bigEndian: dx), UInt32(bigEndian: dy))
-            }
-            let dx = Float(bitPattern: dxBits)
-            let dy = Float(bitPattern: dyBits)
-            guard dx.isFinite, dy.isFinite else {
+        guard let tag = data.first else {
+            return try decoder.decode(SyncMessage.self, from: data)
+        }
+        switch tag {
+        case Self.compactMouseMoveTag:
+            let (dx, dy) = try decodeCompactVector(data, description: "Invalid compact mouse move")
+            return .mouseMove(MouseMove(dx: dx, dy: dy))
+        case Self.compactMouseScrollTag:
+            let (dx, dy) = try decodeCompactVector(data, description: "Invalid compact mouse scroll")
+            return .mouseScroll(MouseScroll(dx: dx, dy: dy))
+        case Self.compactMouseClickTag:
+            guard data.count == Self.compactClickBytes else {
                 throw DecodingError.dataCorrupted(
-                    .init(codingPath: [], debugDescription: "Non-finite mouse delta")
+                    .init(codingPath: [], debugDescription: "Invalid compact mouse click length")
                 )
             }
-            return .mouseMove(MouseMove(dx: dx, dy: dy))
+            let button = Int(data[data.index(after: data.startIndex)])
+            return .mouseClick(MouseClick(button: button))
+        case Self.compactTerminalInputTag:
+            guard data.count == Self.compactTerminalInputBytes else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: [], debugDescription: "Invalid compact terminal input length")
+                )
+            }
+            let code = data[data.index(after: data.startIndex)]
+            switch code {
+            case Self.terminalInputEnterCode:
+                return .terminalInput(.enter)
+            default:
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: [], debugDescription: "Unknown compact terminal input code")
+                )
+            }
+        default:
+            return try decoder.decode(SyncMessage.self, from: data)
         }
-        return try decoder.decode(SyncMessage.self, from: data)
+    }
+
+    private static func encodeCompactVector<Value>(
+        tag: UInt8,
+        dx: Float,
+        dy: Float,
+        value: Value,
+        description: String
+    ) throws -> Data {
+        guard dx.isFinite, dy.isFinite else {
+            throw EncodingError.invalidValue(
+                value,
+                .init(codingPath: [], debugDescription: description)
+            )
+        }
+        var data = Data(capacity: Self.compactVectorBytes)
+        data.append(tag)
+        var encodedDX = dx.bitPattern.bigEndian
+        var encodedDY = dy.bitPattern.bigEndian
+        withUnsafeBytes(of: &encodedDX) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &encodedDY) { data.append(contentsOf: $0) }
+        return data
+    }
+
+    private static func decodeCompactVector(_ data: Data, description: String) throws -> (Float, Float) {
+        guard data.count == Self.compactVectorBytes else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: [], debugDescription: description)
+            )
+        }
+        let (dxBits, dyBits) = data.withUnsafeBytes { raw -> (UInt32, UInt32) in
+            var dx: UInt32 = 0
+            var dy: UInt32 = 0
+            withUnsafeMutableBytes(of: &dx) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[1..<5]))
+            }
+            withUnsafeMutableBytes(of: &dy) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[5..<9]))
+            }
+            return (UInt32(bigEndian: dx), UInt32(bigEndian: dy))
+        }
+        let dx = Float(bitPattern: dxBits)
+        let dy = Float(bitPattern: dyBits)
+        guard dx.isFinite, dy.isFinite else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: [], debugDescription: description)
+            )
+        }
+        return (dx, dy)
     }
 }
 
@@ -529,12 +638,17 @@ struct AnnotationMirrorSync {
     }
 }
 
-struct MouseMove: Codable, Sendable {
+struct MouseMove: Codable, Sendable, Equatable {
     let dx: Float
     let dy: Float
 }
 
-struct MouseClick: Codable, Sendable {
+struct MouseScroll: Codable, Sendable, Equatable {
+    let dx: Float
+    let dy: Float
+}
+
+struct MouseClick: Codable, Sendable, Equatable {
     let button: Int // 0 = left
 }
 

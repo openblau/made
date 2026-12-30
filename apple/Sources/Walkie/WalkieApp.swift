@@ -103,6 +103,12 @@ struct WingmanCommandLedger: Sendable {
         return .acceptAndExecute
     }
 
+    /// Reverts a provisional acceptance when reliable transport delivery fails
+    /// so a live Watch retry is not falsely acknowledged as an executed duplicate.
+    mutating func rollback(_ commandID: UUID) {
+        accepted.removeValue(forKey: commandID)
+    }
+
     private mutating func pruneExpired(now: Date) {
         while queueHead < expirationQueue.count {
             let entry = expirationQueue[queueHead]
@@ -149,12 +155,38 @@ struct WingmanCommandLedger: Sendable {
     }
 }
 
+private final class WingmanReplyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (([String: Any]) -> Void)?
+
+    init(_ handler: (([String: Any]) -> Void)?) {
+        self.handler = handler
+    }
+
+    func send(_ reply: [String: Any]) {
+        let pending = lock.withLock { () -> (([String: Any]) -> Void)? in
+            let current = handler
+            handler = nil
+            return current
+        }
+        pending?(reply)
+    }
+}
+
 @Observable
 final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    /// Returns `true`/`false` if an active dictation session handled Enter
+    /// (preserving the `recordingID`-pinned pane), or `nil` if idle so plain
+    /// `.terminalInput(.enter)` should be sent via `sendReliably`.
+    typealias DictationEnterHandler = @Sendable () async -> Bool?
+
     private struct CommandState: Sendable {
         var ledger = WingmanCommandLedger()
         var syncService: PeerSyncService?
         var isPilotConnected = false
+        var dictationEnterHandler: DictationEnterHandler?
+        var wakeSyncService: (@Sendable () async -> PeerSyncService?)?
+        var connectionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     }
 
     var isWatchReachable = false
@@ -165,15 +197,49 @@ final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificatio
     var syncService: PeerSyncService? {
         get { commandState.withLock { $0.syncService } }
         set {
-            commandState.withLock { state in
+            let waiters = commandState.withLock { state -> [CheckedContinuation<Bool, Never>] in
                 state.syncService = newValue
-                state.isPilotConnected = newValue?.isConnected ?? false
+                let connected = (newValue?.isAuthenticatedConnected ?? false) || (newValue?.isConnected ?? false)
+                state.isPilotConnected = connected
+                guard connected else { return [] }
+                let pending = Array(state.connectionWaiters.values)
+                state.connectionWaiters.removeAll()
+                return pending
             }
+            for waiter in waiters { waiter.resume(returning: true) }
         }
     }
 
+    var dictationEnterHandler: DictationEnterHandler? {
+        get { commandState.withLock { $0.dictationEnterHandler } }
+        set { commandState.withLock { $0.dictationEnterHandler = newValue } }
+    }
+
+    var wakeSyncService: (@Sendable () async -> PeerSyncService?)? {
+        get { commandState.withLock { $0.wakeSyncService } }
+        set { commandState.withLock { $0.wakeSyncService = newValue } }
+    }
+
+    /// Binds `service` and subscribes directly to its transport-queue
+    /// authentication transitions so background WatchConnectivity wakes track
+    /// Pilot connectivity even before SwiftUI mounts a view.
+    func attachSyncService(_ service: PeerSyncService) {
+        syncService = service
+        service.onTransportConnectedChange = { [weak self] connected in
+            self?.updatePilotConnected(connected)
+        }
+        updatePilotConnected(service.isAuthenticatedConnected || service.isConnected)
+    }
+
     func updatePilotConnected(_ isConnected: Bool) {
-        commandState.withLock { $0.isPilotConnected = isConnected }
+        let waiters = commandState.withLock { state -> [CheckedContinuation<Bool, Never>] in
+            state.isPilotConnected = isConnected
+            guard isConnected else { return [] }
+            let pending = Array(state.connectionWaiters.values)
+            state.connectionWaiters.removeAll()
+            return pending
+        }
+        for waiter in waiters { waiter.resume(returning: true) }
     }
 
     func session(_ session: WCSession,
@@ -244,45 +310,172 @@ final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificatio
         completionHandler([.banner, .list, .sound])
     }
 
-    /// Evaluates freshness/idempotency directly on the WatchConnectivity queue,
-    /// forwards Enter and invokes the Watch reply BEFORE any `@MainActor` hop
-    /// or haptic work so busy UI frames never delay Watch acknowledgements.
+    /// Evaluates freshness/idempotency, wakes `PeerSyncService` on cold
+    /// background Watch launches without waiting for a UI frame, routes Enter
+    /// through an active `WalkieTalkie` dictation session when present, sends
+    /// reliably, and replies `"accepted"` ONLY after reliable transport delivery
+    /// succeeds (#552).
     @discardableResult
-    private func handleWingmanCommand(
+    func handleWingmanCommand(
         _ command: WingmanGesturePayload.Command,
         transport: String,
         replyHandler: (([String: Any]) -> Void)?
     ) -> Bool {
+        let reply = WingmanReplyBox(replyHandler)
         let now = Date()
-        let (decision, service) = commandState.withLock { state -> (WingmanCommandDecision, PeerSyncService?) in
+        let snapshot = commandState.withLock { state -> (
+            decision: WingmanCommandDecision,
+            service: PeerSyncService?,
+            dictationHandler: DictationEnterHandler?,
+            wakeHandler: (@Sendable () async -> PeerSyncService?)?
+        ) in
+            let connected = state.isPilotConnected || (state.syncService?.isAuthenticatedConnected ?? false)
             let decision = state.ledger.decide(
                 command,
                 now: now,
-                isPilotConnected: state.isPilotConnected
+                isPilotConnected: connected
             )
-            return (decision, decision == .acceptAndExecute ? state.syncService : nil)
+            return (decision, state.syncService, state.dictationEnterHandler, state.wakeSyncService)
         }
-        switch decision {
+        switch snapshot.decision {
         case .rejectStale:
-            replyHandler?(["status": "rejected"])
+            reply.send(["status": "rejected"])
             walkieConnectivityLogger.notice("Rejected stale Trigger command over \(transport, privacy: .public).")
             return false
         case .rejectUnavailable:
-            replyHandler?(["status": "rejected"])
-            walkieConnectivityLogger.notice("Rejected Trigger command because Pilot is disconnected.")
+            guard let wakeHandler = snapshot.wakeHandler else {
+                reply.send(["status": "rejected"])
+                walkieConnectivityLogger.notice("Rejected Trigger command because Pilot is disconnected.")
+                return false
+            }
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.wakeAndExecuteWingmanCommand(
+                    command,
+                    transport: transport,
+                    wakeHandler: wakeHandler,
+                    reply: reply
+                )
+            }
             return false
         case .acknowledgeDuplicate:
-            replyHandler?(["status": "accepted"])
+            reply.send(["status": "accepted"])
             walkieConnectivityLogger.info("Acknowledged already-executed Trigger command over \(transport, privacy: .public).")
             return true
         case .acceptAndExecute:
-            service?.send(.terminalInput(.enter))
-            replyHandler?(["status": "accepted"])
-            walkieConnectivityLogger.info("Accepted fresh double pinch over \(transport, privacy: .public). Forwarding as Enter to Pilot.")
-            Task { @MainActor in
-                PhoneSessionDelegate.playDoublePinchHaptic()
+            guard let service = snapshot.service else {
+                commandState.withLock { $0.ledger.rollback(command.id) }
+                reply.send(["status": "failed"])
+                return false
+            }
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.deliverAcceptedWingmanCommand(
+                    command,
+                    transport: transport,
+                    service: service,
+                    dictationHandler: snapshot.dictationHandler,
+                    reply: reply
+                )
             }
             return true
+        }
+    }
+
+    private func wakeAndExecuteWingmanCommand(
+        _ command: WingmanGesturePayload.Command,
+        transport: String,
+        wakeHandler: @escaping @Sendable () async -> PeerSyncService?,
+        reply: WingmanReplyBox
+    ) async {
+        if let service = await wakeHandler() {
+            attachSyncService(service)
+        }
+        let remaining = WingmanGesturePayload.maximumAge - max(0, Date().timeIntervalSince(command.sentAt))
+        let waitSeconds = min(max(0, remaining - 0.25), 0.9)
+        if waitSeconds > 0 {
+            _ = await waitForPilotConnection(timeoutSeconds: waitSeconds)
+        }
+        let recheck = commandState.withLock { state -> (
+            decision: WingmanCommandDecision,
+            service: PeerSyncService?,
+            dictationHandler: DictationEnterHandler?
+        ) in
+            let connected = state.isPilotConnected || (state.syncService?.isAuthenticatedConnected ?? false)
+            let decision = state.ledger.decide(
+                command,
+                now: Date(),
+                isPilotConnected: connected
+            )
+            return (decision, state.syncService, state.dictationEnterHandler)
+        }
+        switch recheck.decision {
+        case .acknowledgeDuplicate:
+            reply.send(["status": "accepted"])
+        case .acceptAndExecute:
+            guard let service = recheck.service else {
+                commandState.withLock { $0.ledger.rollback(command.id) }
+                reply.send(["status": "failed"])
+                return
+            }
+            await deliverAcceptedWingmanCommand(
+                command,
+                transport: transport,
+                service: service,
+                dictationHandler: recheck.dictationHandler,
+                reply: reply
+            )
+        case .rejectStale, .rejectUnavailable:
+            reply.send(["status": "rejected"])
+            walkieConnectivityLogger.notice("Rejected Trigger command after cold wake because Pilot is unavailable.")
+        }
+    }
+
+    private func deliverAcceptedWingmanCommand(
+        _ command: WingmanGesturePayload.Command,
+        transport: String,
+        service: PeerSyncService,
+        dictationHandler: DictationEnterHandler?,
+        reply: WingmanReplyBox
+    ) async {
+        let delivered: Bool
+        if let dictationHandler, let handled = await dictationHandler() {
+            delivered = handled
+        } else {
+            delivered = await service.sendReliably(.terminalInput(.enter))
+        }
+        guard delivered else {
+            commandState.withLock { $0.ledger.rollback(command.id) }
+            reply.send(["status": "failed"])
+            walkieConnectivityLogger.notice("Trigger reliable send to Pilot failed over \(transport, privacy: .public).")
+            return
+        }
+        reply.send(["status": "accepted"])
+        walkieConnectivityLogger.info("Delivered fresh double pinch over \(transport, privacy: .public).")
+        await MainActor.run {
+            PhoneSessionDelegate.playDoublePinchHaptic()
+        }
+    }
+
+    private func waitForPilotConnection(timeoutSeconds: TimeInterval) async -> Bool {
+        let waiterID = UUID()
+        return await withCheckedContinuation { continuation in
+            let alreadyConnected = commandState.withLock { state -> Bool in
+                if state.isPilotConnected || (state.syncService?.isAuthenticatedConnected ?? false) {
+                    return true
+                }
+                state.connectionWaiters[waiterID] = continuation
+                return false
+            }
+            if alreadyConnected {
+                continuation.resume(returning: true)
+                return
+            }
+            Task.detached(priority: .userInitiated) { [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int64((timeoutSeconds * 1_000).rounded())))
+                let timedOut = self?.commandState.withLock { state -> CheckedContinuation<Bool, Never>? in
+                    state.connectionWaiters.removeValue(forKey: waiterID)
+                }
+                timedOut?.resume(returning: false)
+            }
         }
     }
 
@@ -301,23 +494,147 @@ final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificatio
     }
 }
 
-/// Holds the lazily-created `PeerSyncService` so `WalkieApp.init()` performs
-/// zero synchronous Keychain or `MCSession` work before `app_init` / Frame 1.
+/// Holds the lazily-created `PeerSyncService` and supports off-main launch
+/// pre-warming strictly gated on `isProtectedDataAvailable` so locked-device
+/// wakes never touch or poison Keychain (#552, #560).
 @MainActor
 @Observable
 final class WalkieSyncStore {
     private(set) var service: PeerSyncService?
 
-    init(service: PeerSyncService? = nil) {
+    @ObservationIgnored private var prewarmTask: Task<PeerSyncService, Never>?
+    @ObservationIgnored private var protectedDataObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var pendingDisplayName: String?
+    @ObservationIgnored private var onServiceReadyCallbacks: [@MainActor (PeerSyncService) -> Void] = []
+    @ObservationIgnored private let isProtectedDataAvailable: @MainActor () -> Bool
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let serviceFactory: @Sendable (String) -> PeerSyncService
+
+    init(
+        service: PeerSyncService? = nil,
+        isProtectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        notificationCenter: NotificationCenter = .default,
+        serviceFactory: @escaping @Sendable (String) -> PeerSyncService = {
+            PeerSyncService(role: .browser, displayName: $0)
+        }
+    ) {
         self.service = service
+        self.isProtectedDataAvailable = isProtectedDataAvailable
+        self.notificationCenter = notificationCenter
+        self.serviceFactory = serviceFactory
+    }
+
+    isolated deinit {
+        prewarmTask?.cancel()
+        if let observer = protectedDataObserver {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    /// Pre-warms `PeerSyncService` and begins Multipeer discovery off
+    /// `@MainActor` when protected data is available; otherwise defers until
+    /// `protectedDataDidBecomeAvailableNotification` fires.
+    func prewarmIfProtectedDataAvailable(
+        displayName: @autoclosure () -> String = UIDevice.current.name,
+        onReady: (@MainActor (PeerSyncService) -> Void)? = nil
+    ) {
+        if let service {
+            service.startIfNeeded()
+            onReady?(service)
+            return
+        }
+        if let onReady {
+            onServiceReadyCallbacks.append(onReady)
+        }
+        if prewarmTask != nil { return }
+        let resolvedName = displayName()
+        if isProtectedDataAvailable() {
+            removeProtectedDataObserver()
+            startPrewarmTask(displayName: resolvedName)
+            return
+        }
+        pendingDisplayName = resolvedName
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = notificationCenter.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let name = self.pendingDisplayName ?? UIDevice.current.name
+                self.pendingDisplayName = nil
+                self.removeProtectedDataObserver()
+                self.prewarmIfProtectedDataAvailable(displayName: name)
+            }
+        }
+    }
+
+    /// Awaits or starts off-main service creation without blocking `@MainActor`
+    /// on Keychain IPC. Returns `nil` while the device is locked before first
+    /// unlock so Keychain is never poisoned.
+    func ensureServiceAsync(
+        displayName: @autoclosure () -> String = UIDevice.current.name
+    ) async -> PeerSyncService? {
+        if let service {
+            service.startIfNeeded()
+            return service
+        }
+        guard isProtectedDataAvailable() else {
+            prewarmIfProtectedDataAvailable(displayName: displayName())
+            return nil
+        }
+        if prewarmTask == nil {
+            removeProtectedDataObserver()
+            startPrewarmTask(displayName: displayName())
+        }
+        guard let task = prewarmTask else { return service }
+        let created = await task.value
+        commitPrewarmedService(created)
+        return service
     }
 
     @discardableResult
     func ensureService(displayName: @autoclosure () -> String = UIDevice.current.name) -> PeerSyncService {
         if let service { return service }
-        let created = PeerSyncService(role: .browser, displayName: displayName())
-        service = created
-        return created
+        removeProtectedDataObserver()
+        let created = serviceFactory(displayName())
+        commitPrewarmedService(created)
+        return service ?? created
+    }
+
+    private func startPrewarmTask(displayName: String) {
+        let factory = serviceFactory
+        let task = Task.detached(priority: .userInitiated) { () -> PeerSyncService in
+            let created = factory(displayName)
+            created.startIfNeeded()
+            return created
+        }
+        prewarmTask = task
+        Task { @MainActor [weak self] in
+            let created = await task.value
+            self?.commitPrewarmedService(created)
+        }
+    }
+
+    private func commitPrewarmedService(_ created: PeerSyncService) {
+        if service == nil {
+            service = created
+        }
+        prewarmTask = nil
+        guard let active = service else { return }
+        let callbacks = onServiceReadyCallbacks
+        onServiceReadyCallbacks.removeAll()
+        for callback in callbacks {
+            callback(active)
+        }
+    }
+
+    private func removeProtectedDataObserver() {
+        if let observer = protectedDataObserver {
+            notificationCenter.removeObserver(observer)
+            protectedDataObserver = nil
+        }
     }
 }
 
@@ -340,7 +657,7 @@ struct WalkieApp: App {
                 guard !demoMode else { return }
                 await StartupBenchmarkProbe.waitForFirstFrameCommit()
                 guard !Task.isCancelled else { return }
-                activateWatchAndNotifications()
+                requestNotificationAuthorization()
             }
             .onAppear {
                 StartupBenchmarkProbe.shared.mark("root_appear")
@@ -359,29 +676,36 @@ struct WalkieApp: App {
             || ProcessInfo.processInfo.arguments.contains("-demoMode")
         self.demoMode = demoMode
 
-        _buildMonitor = State(initialValue: BuildActivityController())
-        _syncStore = State(initialValue: WalkieSyncStore())
+        let syncStore = WalkieSyncStore()
         let delegate = PhoneSessionDelegate()
+        _buildMonitor = State(initialValue: BuildActivityController())
+        _syncStore = State(initialValue: syncStore)
         _phoneSessionDelegate = State(initialValue: delegate)
 
         if !demoMode {
-            // Wire delegates synchronously so background launches never miss
-            // callbacks; defer activate() and requestAuthorization IPC past Frame 1.
+            // Wire delegates synchronously and immediately activate WCSession +
+            // off-main peer pre-warming without gating behind Frame 1 so cold
+            // background WatchConnectivity wakes succeed (#552, #560).
             UNUserNotificationCenter.current().delegate = delegate
+            delegate.wakeSyncService = { [syncStore] in
+                await syncStore.ensureServiceAsync()
+            }
+            syncStore.prewarmIfProtectedDataAvailable { [weak delegate] service in
+                delegate?.attachSyncService(service)
+            }
             if WCSession.isSupported() {
                 WCSession.default.delegate = delegate
+                DispatchQueue.global(qos: .userInitiated).async {
+                    walkieConnectivityLogger.info("Activating default WCSession for Walkie.")
+                    WCSession.default.activate()
+                }
+            } else {
+                walkieConnectivityLogger.error("WCSession is not supported on this device.")
             }
         }
     }
 
-    private func activateWatchAndNotifications() {
-        if WCSession.isSupported() {
-            walkieConnectivityLogger.info("Activating default WCSession for Walkie.")
-            WCSession.default.activate()
-        } else {
-            walkieConnectivityLogger.error("WCSession is not supported on this device.")
-        }
-
+    private func requestNotificationAuthorization() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
             if let error {
                 walkieConnectivityLogger.error("Notification authorization failed: \(error.localizedDescription, privacy: .public)")

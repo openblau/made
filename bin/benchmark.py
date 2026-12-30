@@ -40,8 +40,15 @@ from benchlib.common import (
     round_metric,
     write_json,
 )
-from benchlib.compare import compare_reports, render_comparison_markdown, render_report_markdown
+from benchlib.compare import (
+    check_gates,
+    compare_reports,
+    format_gates_markdown,
+    render_comparison_markdown,
+    render_report_markdown,
+)
 from benchlib.suites import (
+    CORE_SUB_SUITES,
     run_build_suite,
     run_core_suite,
     run_notes_suite,
@@ -54,6 +61,7 @@ ALL_SUITES = [
     ("artifacts", "Bundle, Mach-O binary, framework, and embedded resource sizes"),
     ("packets", "Wire packet sizes, protocol overhead %, bandwidth, and ActivityKit 4 KB audit"),
     ("protocols", "Crypto, ReplayWindow, framing, serialization, and store latency/allocations"),
+    ("transport", "Live loopback DroneLANTransport throughput, loaded tail RTT, windowUpdate ratio, scrubber, and failover"),
     ("files", "File loading, indexing, fuzzy search, parsing, redaction, usage logs, and Git"),
     ("notes", "Notes editor keystroke edit & layout latency (small & 120-section long fixtures)"),
     ("coldstart", "Cold start across Pilot (macOS), Walkie (iOS), Copilot (iPadOS), Wingman (watchOS), Drone"),
@@ -64,9 +72,9 @@ ALL_SUITES = [
 ]
 
 PROFILES = {
-    "fast": ["artifacts", "packets", "protocols", "files", "notes", "web", "rendezvous"],
-    "standard": ["artifacts", "packets", "protocols", "files", "notes", "coldstart", "ui", "web", "rendezvous"],
-    "full": ["artifacts", "packets", "protocols", "files", "notes", "coldstart", "ui", "web", "rendezvous", "build"],
+    "fast": ["artifacts", "packets", "protocols", "transport", "files", "notes", "web", "rendezvous"],
+    "standard": ["artifacts", "packets", "protocols", "transport", "files", "notes", "coldstart", "ui", "web", "rendezvous"],
+    "full": ["artifacts", "packets", "protocols", "transport", "files", "notes", "coldstart", "ui", "web", "rendezvous", "build"],
 }
 
 
@@ -104,15 +112,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         count = len(payload.get("metrics", {}))
         print(f"  [done] {name:12s} ({count:3d} metrics in {elapsed:.1f}s)", flush=True)
 
-    # Batch core Swift suites (packets, protocols, files) into one invocation to avoid re-hashing
-    core_requested = [s for s in selected if s in {"packets", "protocols", "files"}]
+    # Batch core Swift suites (packets, protocols, files, transport) into one invocation to avoid re-hashing
+    core_suite_set = set(CORE_SUB_SUITES)
+    core_requested = [s for s in selected if s in core_suite_set]
     core_ran = False
 
     print(f"Running made benchmark suites: {', '.join(selected)}", flush=True)
     for suite in selected:
         t0 = time.perf_counter()
         try:
-            if suite in {"packets", "protocols", "files"}:
+            if suite in core_suite_set:
                 if core_ran:
                     continue
                 core_ran = True
@@ -174,6 +183,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         "metrics": dict(sorted(metrics.items())),
     }
 
+    gate_report = check_gates(report) if args.check_gates else None
+    if gate_report is not None:
+        report["gates"] = gate_report
+
     if args.output:
         out_path = Path(args.output).resolve()
     else:
@@ -201,7 +214,24 @@ def cmd_run(args: argparse.Namespace) -> int:
         diff = compare_reports(baseline_data, report, threshold_pct=args.threshold_pct)
         _print_diff_summary(diff)
 
-    return 1 if errors else 0
+    if gate_report is not None:
+        _print_gate_results(gate_report)
+
+    gates_failed = gate_report is not None and not gate_report["passed"]
+    return 1 if (errors or gates_failed) else 0
+
+
+def _print_gate_results(gate_report: dict) -> None:
+    s = gate_report["summary"]
+    overall = "PASS" if gate_report["passed"] else "FAIL"
+    print(
+        f"\nPerformance regression gates: {overall} "
+        f"({s['passed']} passed, {s['failed']} failed, {s['missing']} missing, {s['skipped']} skipped)"
+    )
+    for row in gate_report["results"]:
+        obs = "missing" if row["observed"] is None else format_metric_value(row["observed"], row["unit"])
+        lim = f"{row['op']} {format_metric_value(row['threshold'], row['unit'])}"
+        print(f"  [{row['status']:7s}] {row['key']:54s} {obs:>22s}  (gate {lim})")
 
 
 def _print_diff_summary(diff: dict) -> None:
@@ -230,17 +260,26 @@ def cmd_compare(args: argparse.Namespace) -> int:
     baseline = load_json(Path(args.baseline))
     candidate = load_json(Path(args.candidate))
     diff = compare_reports(baseline, candidate, threshold_pct=args.threshold_pct)
+    gate_report = check_gates(candidate) if args.check_gates else None
+    if gate_report is not None:
+        diff["gates"] = gate_report
     if args.json:
         print(json.dumps(diff, indent=2, sort_keys=True))
     else:
         _print_diff_summary(diff)
+        if gate_report is not None:
+            _print_gate_results(gate_report)
     if args.markdown:
         md = render_comparison_markdown(diff)
+        if gate_report is not None:
+            md = f"{md}\n{format_gates_markdown(gate_report)}"
         md_path = Path(args.markdown)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(md, encoding="utf-8")
         print(f"Wrote Markdown comparison -> {md_path}")
     if args.fail_on_regression and diff["summary"]["regressed"] > 0:
+        return 1
+    if gate_report is not None and not gate_report["passed"]:
         return 1
     return 0
 
@@ -278,6 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--physical-ios", action="store_true", help="Also measure cold start on a connected physical iPhone via devicectl")
     run_p.add_argument("--ios-device", help="Physical iPhone name or UDID for --physical-ios")
     run_p.add_argument("--continue-on-error", action="store_true", help="Keep running remaining suites if one fails")
+    run_p.add_argument("--check-gates", action="store_true", help="Enforce calibrated CI performance regression gates and exit 1 on any failure")
 
     cmp_p = sub.add_parser("compare", help="Compare two stored benchmark JSON reports")
     cmp_p.add_argument("baseline", nargs="?", default=str(BASELINE_JSON), help="Baseline JSON path")
@@ -286,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--markdown", help="Write full Markdown comparison table to this path")
     cmp_p.add_argument("--json", action="store_true", help="Print full diff JSON to stdout")
     cmp_p.add_argument("--fail-on-regression", action="store_true", help="Exit 1 if any metric regresses past threshold")
+    cmp_p.add_argument("--check-gates", action="store_true", help="Enforce calibrated CI performance regression gates on candidate and exit 1 on any failure")
 
     rep_p = sub.add_parser("report", help="Render a Markdown scorecard from a benchmark JSON file")
     rep_p.add_argument("input", nargs="?", default=str(BASELINE_JSON))

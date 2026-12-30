@@ -10,7 +10,7 @@ extension DroneLANTransport {
 
     static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
 
-    static let receiveBatchBytes = 262_144
+    static let receiveBatchBytes = 131_072
 
     func failureStageForCurrentPhase(_ state: ConnectionState, error: NWError) -> DroneConnectStage? {
         switch state.phase {
@@ -63,12 +63,14 @@ extension DroneLANTransport {
         var phase: Phase
         var channel: DroneRecordProcessor?
         var usesCredits = false
+        var usesExtendedCredits = false
         var outboundCredits = DroneStreamCreditWindow()
         var inboundCredits = DroneStreamCreditWindow()
+        var creditFlushWorkItem: DispatchWorkItem?
         var waitingSends: [DroneSendReservation] = []
         var queuedSendBytes = 0
         var inFlightBulkBytes = 0
-        var sendWindow = 1_024 * 1_024
+        var sendWindow = 512 * 1_024
         var drainRate: Double?
         var drainStarted: ContinuousClock.Instant?
         var pendingSeals = 0
@@ -94,13 +96,22 @@ extension DroneLANTransport {
         var viabilityDeadline: DispatchWorkItem?
         var closed = false
 
+        func recordAuthenticatedInbound(at now: ContinuousClock.Instant = .now) {
+            lastInboundRecord = now
+            lastValidRecord = now
+        }
+
+        func isHeartbeatTimedOut(now: ContinuousClock.Instant = .now) -> Bool {
+            heldInbound.isEmpty && now - lastValidRecord >= .seconds(DroneLimits.heartbeatTimeout)
+        }
+
         func startHeartbeat(on queue: DispatchQueue, controller: Bool, tick: @escaping @Sendable (DroneEnvelope?) -> Void) {
             heartbeat?.cancel()
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + DroneLimits.heartbeatInterval, repeating: DroneLimits.heartbeatInterval)
             timer.setEventHandler { [weak self] in
                 guard let self, !closed else { return }
-                if heldInbound.isEmpty, ContinuousClock.now - lastValidRecord >= .seconds(DroneLimits.heartbeatTimeout) {
+                if isHeartbeatTimedOut() {
                     tick(nil)
                 } else if controller && supportsEcho {
                     let id = UUID()
@@ -217,8 +228,19 @@ extension DroneLANTransport {
 struct DroneStreamCreditWindow {
     static let connectionLimit = 8 * 1_024 * 1_024
     static let streamLimit = 2 * 1_024 * 1_024
+    /// Coalesce `.windowUpdate` emissions until returned credits reach 25% of `streamLimit` (512 KiB).
+    static let coalesceThreshold = streamLimit / 4
+    /// Flush promptly once remaining stream or connection headroom drops to 25% or below.
+    static let lowWaterAvailable = streamLimit / 4
+    static let connectionLowWaterAvailable = connectionLimit / 4
+    static let lowWaterFlushMinimum = 64 * 1_024
+    static let coalesceInterval: DispatchTimeInterval = .milliseconds(40)
+
     private var total = 0
     private var streams: [UUID: Int] = [:]
+    private var pendingReturns: [UUID: Int] = [:]
+
+    var hasPendingReturns: Bool { !pendingReturns.isEmpty }
 
     func hasSpace(stream: UUID, bytes: Int) -> Bool {
         bytes > 0 && bytes <= Self.connectionLimit - total && bytes <= Self.streamLimit - (streams[stream] ?? 0)
@@ -237,22 +259,95 @@ struct DroneStreamCreditWindow {
         total -= bytes
         return true
     }
+
+    /// Accumulates consumed inbound credits for `stream`. Returns the credit count to
+    /// emit immediately in `.windowUpdate`, `0` when coalesced for a later flush, or
+    /// `nil` if `bytes` exceeds the currently unreturned reservation.
+    mutating func enqueueReturn(stream: UUID, bytes: Int) -> Int? {
+        guard let current = streams[stream], bytes > 0 else { return nil }
+        let pending = pendingReturns[stream] ?? 0
+        guard bytes <= current - pending else { return nil }
+        let updatedPending = pending + bytes
+        let streamAvailable = Self.streamLimit - current
+        let connectionAvailable = Self.connectionLimit - total
+        let lowWater = streamAvailable <= Self.lowWaterAvailable || connectionAvailable <= Self.connectionLowWaterAvailable
+        let shouldFlush = updatedPending >= Self.coalesceThreshold
+            || streamAvailable == 0
+            || connectionAvailable == 0
+            || (lowWater && updatedPending >= Self.lowWaterFlushMinimum)
+        if shouldFlush {
+            pendingReturns.removeValue(forKey: stream)
+            _ = release(stream: stream, bytes: updatedPending)
+            return updatedPending
+        }
+        pendingReturns[stream] = updatedPending
+        return 0
+    }
+
+    /// Releases and returns all coalesced inbound credits across streams.
+    mutating func flushPendingReturns() -> [(stream: UUID, bytes: Int)] {
+        guard !pendingReturns.isEmpty else { return [] }
+        let flushed = pendingReturns.map { (stream: $0.key, bytes: $0.value) }
+        pendingReturns.removeAll(keepingCapacity: true)
+        for item in flushed {
+            _ = release(stream: item.stream, bytes: item.bytes)
+        }
+        return flushed
+    }
 }
 
 extension DroneEnvelope {
     var creditCharge: (stream: UUID, bytes: Int)? {
-        guard let key = sessionID?.rawValue ?? requestID else { return nil }
-        let bytes: Int
+        creditCharge(extended: true)
+    }
+
+    func creditCharge(extended: Bool) -> (stream: UUID, bytes: Int)? {
         switch body {
-        case .input(let input) where input.offset != nil: bytes = input.data.count
-        case .output(let output): bytes = output.data.count
-        case .toolOutput(let output): bytes = output.data.count
-        case .toolReadResult(let result): bytes = result.data.count
-        case .toolSync(let sync): bytes = sync.bundle.count
-        case .benchmarkProbe(let probe): bytes = probe.payload.count
-        default: return nil
+        case .input(let input) where input.offset != nil:
+            guard let key = sessionID?.rawValue ?? requestID, !input.data.isEmpty else { return nil }
+            return (key, input.data.count)
+        case .output(let output):
+            guard let key = sessionID?.rawValue ?? requestID, !output.data.isEmpty else { return nil }
+            return (key, output.data.count)
+        case .toolOutput(let output):
+            guard let key = sessionID?.rawValue ?? requestID, !output.data.isEmpty else { return nil }
+            return (key, output.data.count)
+        case .toolReadResult(let result):
+            guard let key = sessionID?.rawValue ?? requestID, !result.data.isEmpty else { return nil }
+            return (key, result.data.count)
+        case .toolSync(let sync):
+            guard let key = sessionID?.rawValue ?? requestID, !sync.bundle.isEmpty else { return nil }
+            return (key, sync.bundle.count)
+        case .benchmarkProbe(let probe):
+            guard let key = sessionID?.rawValue ?? requestID, !probe.payload.isEmpty else { return nil }
+            return (key, probe.payload.count)
+        case .transfer(.chunk(let id, _, let data)) where extended:
+            return !data.isEmpty ? (id, data.count) : nil
+        case .transfer(.readData(_, let data, _)) where extended:
+            return !data.isEmpty ? (Self.transferReadStreamID, data.count) : nil
+        case .exec(.output(let output)) where extended:
+            guard let key = sessionID?.rawValue ?? requestID, !output.data.isEmpty else { return nil }
+            return (key, output.data.count)
+        default:
+            return nil
         }
-        return bytes > 0 ? (key, bytes) : nil
+    }
+
+    /// Data-plane tail markers (such as final EOF frames or `.transferFinish`) must stay
+    /// ordered behind any credit-blocked bulk frames on the same stream; control frames bypass.
+    var mustOrderBehindPendingStreamData: Bool {
+        switch (kind, body) {
+        case (.transferFinish, _), (.output, _):
+            return true
+        case (.input, .input(let input)) where input.offset != nil:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isCriticalControl: Bool {
+        DroneMuxScheduler.priority(for: self) == 0
     }
 }
 
@@ -403,8 +498,8 @@ extension DroneLANTransport.ConnectionState {
             let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
             let rate = Double(bytes) / max(0.0001, seconds)
             drainRate = drainRate.map { $0 * 0.8 + rate * 0.2 } ?? rate
-            let rtt = max(1, min(1_000, lastRTTMilliseconds ?? 5))
-            sendWindow = Int(max(524_288, min(8_388_608, (drainRate ?? rate) * rtt / 500)))
+            let rtt = max(0.5, min(1_000, lastRTTMilliseconds ?? 1))
+            sendWindow = Int(max(262_144, min(8_388_608, (drainRate ?? rate) * rtt / 1_000)))
         }
         drainStarted = inFlightBulkBytes > 0 ? .now : nil
     }
@@ -444,6 +539,177 @@ extension DroneLANTransport.ConnectionState {
 }
 
 extension DroneLANTransport {
+    static let maxWaitingSends = 4_096
+    static let maxPendingSeals = 1_024
+    static let maxCriticalPendingSeals = 2_048
+    static let maxHardPendingSeals = 4_096
+
+    func makeRecordProcessor(_ channel: DroneSecureChannel, for state: ConnectionState) -> DroneRecordProcessor {
+        DroneRecordProcessor(channel, lifecycle: queue) { [weak self, weak state] result, ack in
+            guard let self, let state, !state.closed else { return }
+            switch result {
+            case .success(let records):
+                var completedFinalCount = 0
+                for record in records where record.isFinal {
+                    completedFinalCount += 1
+                }
+                state.pendingSeals = max(0, state.pendingSeals - completedFinalCount)
+                self.sendSealedBatch(records, state: state, ack: ack)
+                if completedFinalCount > 0 {
+                    self.drainWaitingSends(state)
+                }
+            case .failure:
+                self.closeConnection(state, failure: .protocolViolation)
+            }
+        }
+    }
+
+    func sendSealedBatch(
+        _ records: [DroneRecordProcessor.SealedRecord],
+        state: ConnectionState,
+        ack: @escaping @Sendable () -> Void
+    ) {
+        guard !records.isEmpty else { ack(); return }
+        for record in records {
+            let total = record.wirePayloadBytes
+            guard total > 0, total <= DroneLimits.maxFrameBytes else {
+                closeConnection(state, failure: .protocolViolation)
+                return
+            }
+        }
+        let completions = records.compactMap { $0.isFinal ? $0.onComplete : nil }
+        let batchCompletion = NWConnection.SendCompletion.contentProcessed { [weak self, weak state] error in
+            guard let self, let state, !state.closed else { return }
+            if error != nil {
+                self.closeConnection(state, failure: .disconnected)
+            } else {
+                ack()
+                for callback in completions { callback() }
+            }
+        }
+        let lastIndex = records.count - 1
+        state.connection.batch {
+            for (index, record) in records.enumerated() {
+                var prefixAndHeader = Data(capacity: DroneWire.headerSize + record.header.count)
+                var length = UInt32(record.wirePayloadBytes).bigEndian
+                withUnsafeBytes(of: &length) { prefixAndHeader.append(contentsOf: $0) }
+                prefixAndHeader.append(record.header)
+                state.connection.send(content: prefixAndHeader, completion: .idempotent)
+                if !record.ciphertext.isEmpty {
+                    state.connection.send(content: record.ciphertext, completion: .idempotent)
+                }
+                let completion: NWConnection.SendCompletion = index == lastIndex ? batchCompletion : .idempotent
+                state.connection.send(content: record.tag, completion: completion)
+            }
+        }
+    }
+
+    func returnCredit(_ stream: UUID, bytes: Int, state: ConnectionState) {
+        guard let immediate = state.inboundCredits.enqueueReturn(stream: stream, bytes: bytes) else { return }
+        if immediate > 0 {
+            sendWindowUpdates(stream: stream, bytes: immediate, state: state)
+            if !state.inboundCredits.hasPendingReturns {
+                state.creditFlushWorkItem?.cancel()
+                state.creditFlushWorkItem = nil
+            }
+        } else {
+            scheduleCreditFlushLocked(state)
+        }
+    }
+
+    func submit(_ reservation: DroneSendReservation, state: ConnectionState) {
+        let envelope = reservation.envelope
+        let charge = envelope.creditCharge(extended: state.usesExtendedCredits)
+        let stream = envelope.schedulingStream
+        let followsPending = envelope.mustOrderBehindPendingStreamData
+            && stream != nil
+            && state.waitingSends.contains { $0.envelope.schedulingStream == stream }
+        if charge == nil && !followsPending {
+            let sealLimit = envelope.isCriticalControl ? Self.maxCriticalPendingSeals : Self.maxPendingSeals
+            if state.pendingSeals < sealLimit {
+                sendLocked(envelope, state: state)
+                reservation.finish(.success(()))
+                return
+            }
+        }
+        let bytes = charge?.bytes ?? 0
+        guard state.waitingSends.count < Self.maxWaitingSends,
+              bytes <= DroneMuxScheduler.maximumBufferedBytes - state.queuedSendBytes else {
+            reservation.finish(.failure(DroneProtocolError.resourceLimit))
+            return
+        }
+        state.waitingSends.append(reservation)
+        state.queuedSendBytes += bytes
+        drainWaitingSends(state)
+    }
+
+    func drainWaitingSends(_ state: ConnectionState) {
+        var waiting: [DroneSendReservation] = []
+        var blocked: Set<UUID> = []
+        for reservation in state.waitingSends {
+            let envelope = reservation.envelope
+            guard let charge = envelope.creditCharge(extended: state.usesExtendedCredits) else {
+                if reservation.isComplete { continue }
+                let sealLimit = envelope.isCriticalControl ? Self.maxCriticalPendingSeals : Self.maxPendingSeals
+                let mustWait = envelope.mustOrderBehindPendingStreamData
+                    && envelope.schedulingStream.map { blocked.contains($0) } == true
+                if mustWait || state.pendingSeals >= sealLimit {
+                    waiting.append(reservation)
+                } else {
+                    sendLocked(envelope, state: state)
+                    reservation.finish(.success(()))
+                }
+                continue
+            }
+            if reservation.isComplete { state.queuedSendBytes -= charge.bytes; continue }
+            let limit = max(charge.bytes, state.sendWindow)
+            guard state.pendingSeals < Self.maxPendingSeals,
+                  !blocked.contains(charge.stream), state.inFlightBulkBytes <= limit - charge.bytes,
+                  !state.usesCredits || state.outboundCredits.reserve(stream: charge.stream, bytes: charge.bytes) else {
+                blocked.insert(charge.stream)
+                waiting.append(reservation)
+                continue
+            }
+            state.queuedSendBytes -= charge.bytes
+            state.inFlightBulkBytes += charge.bytes
+            if state.drainStarted == nil { state.drainStarted = .now }
+            sendLocked(envelope, state: state, onDrained: { [weak self, weak state] in
+                guard let self, let state, !state.closed else { return }
+                state.finishedSending(bytes: charge.bytes)
+                self.drainWaitingSends(state)
+            })
+            reservation.finish(.success(()))
+        }
+        state.waitingSends = waiting
+    }
+
+    func sendWindowUpdates(stream: UUID, bytes: Int, state: ConnectionState) {
+        var remaining = bytes
+        while remaining > 0 {
+            let chunk = min(remaining, DroneLimits.maxEnvelopeBytes)
+            sendLocked(DroneEnvelope(kind: .windowUpdate, requestID: stream, body: .windowUpdate(chunk)), state: state)
+            remaining -= chunk
+        }
+    }
+
+    func scheduleCreditFlushLocked(_ state: ConnectionState) {
+        guard state.creditFlushWorkItem == nil, !state.closed else { return }
+        let work = DispatchWorkItem { [weak self, weak state] in
+            guard let self, let state, !state.closed else { return }
+            state.creditFlushWorkItem = nil
+            self.flushPendingCreditsLocked(state)
+        }
+        state.creditFlushWorkItem = work
+        queue.asyncAfter(deadline: .now() + DroneStreamCreditWindow.coalesceInterval, execute: work)
+    }
+
+    func flushPendingCreditsLocked(_ state: ConnectionState) {
+        let pending = state.inboundCredits.flushPendingReturns()
+        for item in pending {
+            sendWindowUpdates(stream: item.stream, bytes: item.bytes, state: state)
+        }
+    }
+
     func updatePolicyMetadata(managedBy: [String], digest: String, requirePostQuantum: Bool = false) {
         queue.async { [weak self] in
             self?.requiresPostQuantum = requirePostQuantum

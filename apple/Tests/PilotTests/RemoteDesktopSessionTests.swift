@@ -157,6 +157,37 @@ struct RemoteDesktopSessionManagerTests {
         #expect(manager.existingSession(for: id) === session)
         #expect(session.status == .idle)
     }
+
+    @Test("Hidden VNC tabs use a <= 30s disconnect timeout and 10s sweep cadence")
+    func backgroundTimeoutAndSweepCadenceAreBounded() {
+        #expect(RemoteDesktopSessionManager.backgroundGracePeriod <= 30)
+        #expect(RemoteDesktopSessionManager.backgroundGracePeriod > 0)
+        #expect(RemoteDesktopSessionManager.idleSweepInterval == .seconds(10))
+    }
+
+    @Test("High Performance preference configures RoyalVNCKit display-link pacing and encoding order")
+    func highPerformanceWiresIntoConnectionSettings() {
+        let standard = RemoteDesktopSession.makeConnectionSettings(
+            host: "mini.local",
+            port: 5900,
+            isClipboardRedirectionEnabled: false,
+            isHighPerformanceEnabled: false
+        )
+        #expect(!standard.useDisplayLink)
+        #expect(standard.frameEncodings == .default)
+        #expect(standard.colorDepth == .depth24Bit)
+
+        let highPerformance = RemoteDesktopSession.makeConnectionSettings(
+            host: "mini.local",
+            port: 5900,
+            isClipboardRedirectionEnabled: true,
+            isHighPerformanceEnabled: true
+        )
+        #expect(highPerformance.useDisplayLink)
+        #expect(highPerformance.frameEncodings.first == .zrle)
+        #expect(highPerformance.colorDepth == .depth24Bit)
+        #expect(highPerformance.isClipboardRedirectionEnabled)
+    }
 }
 
 @Suite("Remote desktop connection lifecycle")
@@ -384,6 +415,77 @@ struct RemoteDesktopConnectionLifecycleTests {
             return
         }
         #expect(message.contains("timed out"))
+    }
+
+    @Test("Hidden live VNC session disconnects after 30s grace period and flags foreground reconnect")
+    func hiddenLiveSessionReapsAndReconnects() async throws {
+        let server = try SilentVNCServer()
+        defer { server.stop() }
+        try await waitUntil { server.port != nil }
+        let port = try #require(server.port)
+
+        let manager = RemoteDesktopSessionManager()
+        defer { manager.endAllSessions() }
+        let id = UUID()
+        let session = manager.session(for: id)
+
+        session.connect(
+            host: "127.0.0.1",
+            port: port,
+            username: "",
+            password: "secret",
+            savePasswordOnSuccess: false,
+            isClipboardRedirectionEnabled: false,
+            isHighPerformanceEnabled: true
+        )
+        let connection = try #require(session.activeConnection)
+        #expect(connection.settings.useDisplayLink)
+        #expect(connection.settings.frameEncodings.first == .zrle)
+        let relay = try #require(session.connectionDelegate)
+        relay.connection(connection, stateDidChange: .connected)
+        try await waitUntil { session.status == .connected }
+
+        // Backgrounding starts the 30-second grace clock.
+        manager.setActive(nil)
+        let backgroundedAt = try #require(session.backgroundedAt)
+
+        // Still within the grace period: keep the live connection.
+        manager.reapIdleSessions(now: backgroundedAt.addingTimeInterval(29))
+        #expect(session.isLive)
+        #expect(!session.shouldReconnectOnForeground)
+
+        // Past the 30-second grace period: drop the socket and mark for
+        // seamless foreground auto-reconnect while retaining the session.
+        manager.reapIdleSessions(now: backgroundedAt.addingTimeInterval(RemoteDesktopSessionManager.backgroundGracePeriod))
+        #expect(manager.existingSession(for: id) === session)
+        #expect(!session.isLive)
+        #expect(session.status == .idle)
+        #expect(session.shouldReconnectOnForeground)
+        #expect(session.hadPasswordAtConnect)
+
+        // Re-focusing and reconnecting clears the marker and restores a live connection.
+        manager.setActive(id)
+        #expect(session.backgroundedAt == nil)
+        session.connect(
+            host: "127.0.0.1",
+            port: port,
+            username: "",
+            password: "secret",
+            savePasswordOnSuccess: false,
+            isClipboardRedirectionEnabled: false,
+            isHighPerformanceEnabled: false
+        )
+        #expect(!session.shouldReconnectOnForeground)
+        #expect(session.activeConnection?.settings.useDisplayLink == false)
+        let reconnected = try #require(session.activeConnection)
+        let reconnectedRelay = try #require(session.connectionDelegate)
+        reconnectedRelay.connection(reconnected, stateDidChange: .connected)
+        try await waitUntil { session.status == .connected }
+
+        // Explicit disconnect must not arm foreground auto-reconnect.
+        session.disconnect()
+        #expect(!session.shouldReconnectOnForeground)
+        #expect(!session.isLive)
     }
 
     private func connect(_ session: RemoteDesktopSession, port: Int) {

@@ -1,8 +1,14 @@
 import { env } from "cloudflare:workers";
 import { reset, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { providerToken, pushPayload, type BuildState } from "../src/build-activity";
+import {
+  BuildActivityRoom,
+  cachedProviderToken,
+  providerToken,
+  pushPayload,
+  type BuildState,
+} from "../src/build-activity";
 
 interface RuntimeMetric {
   value: number;
@@ -71,6 +77,7 @@ function makeRequest(path: string, body?: unknown, ip = "203.0.113.10"): Request
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await reset();
 });
 
@@ -94,7 +101,7 @@ describe("rendezvous runtime performance benchmark", () => {
       details: healthz,
     };
 
-    // 2. Signaling register + get-peer
+    // 2. Signaling register + cached get-peer + 1-RTT WebSocket push
     const pairToken = `BENCHTOKEN${crypto.randomUUID().replaceAll("-", "")}`;
     const peerA = { token: pairToken, publicKey: makePublicKey(1), port: 41_001 };
     const peerB = { token: pairToken, publicKey: makePublicKey(2), port: 41_002 };
@@ -130,11 +137,56 @@ describe("rendezvous runtime performance benchmark", () => {
       direction: "lower_is_better",
       suite: "rendezvous",
       category: "Rendezvous Signaling DO",
-      description: "POST /get-peer SignalingRoom DO lookup latency",
+      description: "POST /get-peer SignalingRoom DO in-memory cached lookup latency",
       details: getPeer,
     };
 
-    // 3. WebSocket RendezvousRoom relay latency + alarm write count
+    const wsPush = await sampleMs(1, 5, 1, async () => {
+      const pushToken = `PUSHTK${crypto.randomUUID().replaceAll("-", "")}`;
+      const keyA = makePublicKey(11);
+      const keyB = makePublicKey(12);
+      const wsRes = await worker.fetch(
+        new Request("https://rendezvous.example.test/signal/ws", {
+          headers: {
+            Upgrade: "websocket",
+            Authorization: `Bearer ${pushToken}`,
+            "CF-Connecting-IP": "203.0.113.15",
+            "X-Signal-Public-Key": keyA,
+            "X-Signal-Port": "42001",
+          },
+        }),
+        env,
+      );
+      expect(wsRes.status).toBe(101);
+      const ws = wsRes.webSocket!;
+      ws.accept();
+      const pushed = new Promise<void>((resolve) => {
+        ws.addEventListener("message", (event) => {
+          if (typeof event.data === "string" && JSON.parse(event.data).type === "peer") {
+            resolve();
+          }
+        });
+      });
+      const regB = await worker.fetch(
+        makeRequest("/register", { token: pushToken, publicKey: keyB, port: 42_002 }, "203.0.113.16"),
+        env,
+      );
+      expect(regB.status).toBe(200);
+      await regB.text();
+      await pushed;
+      ws.close(1000, "done");
+    });
+    metrics["rendezvous.signaling.ws_push_rtt_ms"] = {
+      value: wsPush.p50,
+      unit: "ms",
+      direction: "lower_is_better",
+      suite: "rendezvous",
+      category: "Rendezvous Signaling DO",
+      description: "1-RTT SignalingRoom WebSocket push peer exchange latency (0 polling)",
+      details: wsPush,
+    };
+
+    // 3. WebSocket RendezvousRoom binary relay latency, zero serializeAttachment, & sustained burst
     const connectPeer = async (code: string, ip: string) => {
       const res = await worker.fetch(
         new Request(`https://rendezvous.example.test/room/${code}`, {
@@ -168,6 +220,7 @@ describe("rendezvous runtime performance benchmark", () => {
       });
 
     let alarmWritesDuringRelay = 0;
+    let serializeCallsDuringRelay = 0;
     for (const [label, size] of [
       ["64b", 64],
       ["4kb", 4_096],
@@ -183,6 +236,13 @@ describe("rendezvous runtime performance benchmark", () => {
           alarmWritesDuringRelay += 1;
           return origSetAlarm(...args);
         }) as typeof state.storage.setAlarm;
+        for (const socket of state.getWebSockets()) {
+          const origSerialize = socket.serializeAttachment.bind(socket);
+          socket.serializeAttachment = ((attachment: unknown) => {
+            serializeCallsDuringRelay += 1;
+            return origSerialize(attachment);
+          }) as typeof socket.serializeAttachment;
+        }
       });
 
       const payload = new Uint8Array(size);
@@ -209,6 +269,83 @@ describe("rendezvous runtime performance benchmark", () => {
       wsB.close(1000, "done");
     }
 
+    // Sustained binary burst throughput check (0 serializeAttachment, 0 alarm writes).
+    {
+      const burstRoom = `BURSTROOM${crypto.randomUUID().replaceAll("-", "")}`;
+      const wsA = await connectPeer(burstRoom, "203.0.113.24");
+      const wsB = await connectPeer(burstRoom, "203.0.113.25");
+      const burstStub = env.ROOMS.get(env.ROOMS.idFromName(burstRoom));
+      await runInDurableObject(burstStub, async (_instance, state) => {
+        for (const socket of state.getWebSockets()) {
+          const origSerialize = socket.serializeAttachment.bind(socket);
+          socket.serializeAttachment = ((attachment: unknown) => {
+            serializeCallsDuringRelay += 1;
+            return origSerialize(attachment);
+          }) as typeof socket.serializeAttachment;
+        }
+      });
+
+      // 1) Direct DO handler sustained 300 x 16 KiB binary burst (measures DO fast-path cost).
+      const doBurstFrames = 300;
+      const doBurstBytes = 16 * 1024;
+      let doElapsedMs = 0;
+      await runInDurableObject(burstStub, async (instance, state) => {
+        const [sender] = state.getWebSockets();
+        const frame = new ArrayBuffer(doBurstBytes);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const start = performance.now();
+        for (let i = 0; i < doBurstFrames; i += 1) {
+          await instance.webSocketMessage(sender, frame);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        doElapsedMs = Math.max(performance.now() - start, 0.001);
+      });
+      const doBurstElapsedSec = doElapsedMs / 1_000;
+      const doHandlerMsPerFrame = round(doElapsedMs / doBurstFrames);
+      const doHandlerMsgsPerSec = round(doBurstFrames / doBurstElapsedSec);
+      const doHandlerMbps = round(
+        (doBurstFrames * doBurstBytes * 8) / (doBurstElapsedSec * 1_000_000),
+      );
+      metrics["rendezvous.ws_relay.do_handler_16kb_ms"] = {
+        value: doHandlerMsPerFrame,
+        unit: "ms",
+        direction: "lower_is_better",
+        suite: "rendezvous",
+        category: "Rendezvous WebSocket Relay",
+        description: "RendezvousRoom DO webSocketMessage binary fast-path latency (16 KiB frame, 300-frame burst)",
+        details: {
+          frames: doBurstFrames,
+          frame_bytes: doBurstBytes,
+          elapsed_ms: round(doElapsedMs),
+          msgs_per_sec: doHandlerMsgsPerSec,
+          mbps: doHandlerMbps,
+        },
+      };
+      metrics["rendezvous.ws_relay.sustained_burst_msgs_per_sec"] = {
+        value: doHandlerMsgsPerSec,
+        unit: "msgs/s",
+        direction: "higher_is_better",
+        suite: "rendezvous",
+        category: "Rendezvous WebSocket Relay",
+        description: "Sustained binary burst message rate through RendezvousRoom DO fast path",
+        details: { frames: doBurstFrames, frame_bytes: doBurstBytes, elapsed_ms: round(doElapsedMs) },
+      };
+      metrics["rendezvous.ws_relay.sustained_burst_mbps"] = {
+        value: doHandlerMbps,
+        unit: "Mbps",
+        direction: "higher_is_better",
+        suite: "rendezvous",
+        category: "Rendezvous WebSocket Relay",
+        description: "Sustained binary burst throughput through RendezvousRoom DO fast path",
+        details: { frames: doBurstFrames, frame_bytes: doBurstBytes, elapsed_ms: round(doElapsedMs) },
+      };
+      wsA.close(1000, "done");
+      wsB.close(1000, "done");
+    }
+
+    expect(alarmWritesDuringRelay).toBe(0);
+    expect(serializeCallsDuringRelay).toBe(0);
+
     metrics["rendezvous.ws_relay.alarm_storage_writes"] = {
       value: alarmWritesDuringRelay,
       unit: "writes",
@@ -217,8 +354,16 @@ describe("rendezvous runtime performance benchmark", () => {
       category: "Rendezvous WebSocket Relay",
       description: "DO storage setAlarm writes executed during sustained WebSocket message relay",
     };
+    metrics["rendezvous.ws_relay.serialize_attachment_calls"] = {
+      value: serializeCallsDuringRelay,
+      unit: "calls",
+      direction: "lower_is_better",
+      suite: "rendezvous",
+      category: "Rendezvous WebSocket Relay",
+      description: "Per-frame serializeAttachment calls executed during sustained WebSocket binary relay",
+    };
 
-    // 4. BuildActivity ES256 JWT signing + pushPayload + register/update/end DO flow
+    // 4. BuildActivity ES256 JWT signing, isolate cache reuse, & immediate completion delivery
     const pair = (await crypto.subtle.generateKey(
       { name: "ECDSA", namedCurve: "P-256" },
       true,
@@ -244,8 +389,62 @@ describe("rendezvous runtime performance benchmark", () => {
       direction: "lower_is_better",
       suite: "rendezvous",
       category: "Build Activity APNs",
-      description: "ES256 P-256 APNs provider JWT importKey+sign latency",
+      description: "ES256 P-256 APNs provider JWT sign latency (cached P-256 key)",
       details: { ...jwtStats, jwt_bytes: jwtBytes },
+    };
+
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const cachedJwtStats = await sampleMs(2, 5, 100, async () => {
+      const jwt = await cachedProviderToken(signingEnv, nowSeconds);
+      expect(jwt.length).toBeGreaterThan(50);
+    });
+    metrics["rendezvous.apns.cached_jwt_ms"] = {
+      value: cachedJwtStats.p50,
+      unit: "ms",
+      direction: "lower_is_better",
+      suite: "rendezvous",
+      category: "Build Activity APNs",
+      description: "Isolate-scoped cached APNs ES256 JWT lookup latency",
+      details: cachedJwtStats,
+    };
+
+    // Immediate APNs completion delivery (0 alarm wait vs previous >= 1,000 ms).
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const immediateCompletionStats = await sampleMs(1, 5, 1, async () => {
+      const stub = env.BUILD_ACTIVITIES.getByName(crypto.randomUUID());
+      const rk = "joeblau/made/999002/1";
+      await runInDurableObject(stub, async (_instance, state) => {
+        const room = new BuildActivityRoom(state, signingEnv);
+        expect(
+          await room.register({
+            runKey: rk,
+            token: "cd".repeat(32),
+            environment: "sandbox",
+            bundleId: "app.blau.plotter",
+          }),
+        ).toBe(204);
+        const nowSec = Date.now() / 1000;
+        expect(
+          await room.update(rk, {
+            status: "completed",
+            conclusion: "success",
+            startedAt: nowSec - 30,
+            finishedAt: nowSec,
+            checkedAt: nowSec,
+          }),
+        ).toBe(202);
+      });
+    });
+    expect(fetchSpy).toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    metrics["rendezvous.build_activity.immediate_completion_ms"] = {
+      value: immediateCompletionStats.p50,
+      unit: "ms",
+      direction: "lower_is_better",
+      suite: "rendezvous",
+      category: "Build Activity APNs",
+      description: "Immediate APNs Live Activity completion delivery latency (no 1s alarm delay)",
+      details: immediateCompletionStats,
     };
 
     const sampleState: BuildState = {
@@ -306,5 +505,5 @@ describe("rendezvous runtime performance benchmark", () => {
     };
 
     console.log(`MADE_RENDEZVOUS_BENCH_JSON:${JSON.stringify({ version: 1, metrics })}`);
-  });
+  }, 30_000);
 });

@@ -341,6 +341,85 @@ struct SyncMessagesTests {
             Issue.record("Expected workspaceDetail case")
         }
     }
+
+    @Test("ObserveWorkspace carries optional focusedPaneID and remains legacy-compatible")
+    func observeWorkspaceFocusedPaneCompatibility() throws {
+        let workspaceID = UUID()
+        let paneID = UUID()
+        let withPane = ObserveWorkspace(workspaceID: workspaceID, focusedPaneID: paneID)
+        let decoded = try decoder.decode(ObserveWorkspace.self, from: encoder.encode(withPane))
+        #expect(decoded.workspaceID == workspaceID)
+        #expect(decoded.focusedPaneID == paneID)
+
+        let legacyJSON = #"{"workspaceID":"\#(workspaceID.uuidString)"}"#
+        let legacyDecoded = try decoder.decode(ObserveWorkspace.self, from: Data(legacyJSON.utf8))
+        #expect(legacyDecoded.workspaceID == workspaceID)
+        #expect(legacyDecoded.focusedPaneID == nil)
+    }
+
+    @Test("Compact binary wire fast-path encodes mouseMove, mouseScroll, mouseClick, and terminalInput with JSON fallback")
+    func compactBinaryWireFastPathAndJSONFallback() throws {
+        let move = SyncMessage.mouseMove(MouseMove(dx: 3.5, dy: -2.25))
+        let moveWire = try move.encodeWire(using: encoder)
+        #expect(moveWire.count == 9)
+        #expect(moveWire.first == 0x01)
+        if case .mouseMove(let decodedMove) = try SyncMessage.decodeWire(moveWire, using: decoder) {
+            #expect(decodedMove == MouseMove(dx: 3.5, dy: -2.25))
+        } else {
+            Issue.record("Expected compact mouseMove")
+        }
+
+        let scroll = SyncMessage.mouseScroll(MouseScroll(dx: -1.5, dy: 12.0))
+        let scrollWire = try scroll.encodeWire(using: encoder)
+        #expect(scrollWire.count == 9)
+        #expect(scrollWire.first == 0x02)
+        if case .mouseScroll(let decodedScroll) = try SyncMessage.decodeWire(scrollWire, using: decoder) {
+            #expect(decodedScroll == MouseScroll(dx: -1.5, dy: 12.0))
+        } else {
+            Issue.record("Expected compact mouseScroll")
+        }
+
+        let click = SyncMessage.mouseClick(MouseClick(button: 1))
+        let clickWire = try click.encodeWire(using: encoder)
+        #expect(clickWire.count == 2)
+        #expect(clickWire == Data([0x03, 0x01]))
+        if case .mouseClick(let decodedClick) = try SyncMessage.decodeWire(clickWire, using: decoder) {
+            #expect(decodedClick == MouseClick(button: 1))
+        } else {
+            Issue.record("Expected compact mouseClick")
+        }
+
+        let enter = SyncMessage.terminalInput(.enter)
+        let enterWire = try enter.encodeWire(using: encoder)
+        #expect(enterWire.count == 2)
+        #expect(enterWire == Data([0x04, 0x01]))
+        if case .terminalInput(let decodedInput) = try SyncMessage.decodeWire(enterWire, using: decoder) {
+            #expect(decodedInput == .enter)
+        } else {
+            Issue.record("Expected compact terminalInput")
+        }
+
+        // JSON fallback remains 100% decodable for older peers.
+        for legacy in [move, scroll, click, enter] {
+            let json = try encoder.encode(legacy)
+            #expect(json.first == 0x7B)
+            _ = try SyncMessage.decodeWire(json, using: decoder)
+        }
+
+        // Malformed compact binary tags are rejected before mutation.
+        #expect(throws: Error.self) {
+            _ = try SyncMessage.decodeWire(Data([0x02, 0x00]), using: decoder)
+        }
+        #expect(throws: Error.self) {
+            _ = try SyncMessage.decodeWire(Data([0x03]), using: decoder)
+        }
+        #expect(throws: Error.self) {
+            _ = try SyncMessage.decodeWire(Data([0x04, 0xFF]), using: decoder)
+        }
+        #expect(throws: Error.self) {
+            _ = try SyncMessage.mouseScroll(MouseScroll(dx: .nan, dy: 0)).encodeWire(using: encoder)
+        }
+    }
 }
 
 @Suite("AudioOutputDevice")

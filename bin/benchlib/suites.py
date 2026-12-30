@@ -11,8 +11,13 @@ import tempfile
 
 from .common import ROOT, make_metric, round_metric, summarize_samples
 
+CORE_SUB_SUITES = ("packets", "protocols", "files", "transport")
+
 
 def run_core_suite(sub_suites: list[str]) -> dict:
+    unknown = [s for s in sub_suites if s not in CORE_SUB_SUITES]
+    if unknown:
+        raise ValueError(f"Unknown core sub-suite(s): {', '.join(unknown)}")
     with tempfile.TemporaryDirectory(prefix="made-core-bench-") as tmp:
         out_path = Path(tmp) / "core.json"
         cmd = [

@@ -61,6 +61,76 @@ enum EncodedVideoSample {
             throw .blockBuffer(blockStatus)
         }
 
+        let sampleBuffer = try makeSampleBuffer(
+            blockBuffer: blockBuffer,
+            byteCount: byteCount,
+            format: format,
+            timing: timing,
+            attachments: attachments
+        )
+        return sampleBuffer
+    }
+
+    /// Zero-copy variant for callers whose `payload` is an immutable `Data`
+    /// (or slice) owned by CoreMedia until the returned `CMSampleBuffer` is
+    /// released. Retains the backing `NSData` via `CMBlockBufferCustomBlockSource`
+    /// instead of allocating and copying the full HEVC access unit.
+    static func makeZeroCopy(
+        retaining payload: Data,
+        format: CMFormatDescription,
+        timing: CMSampleTimingInfo,
+        attachments: Attachments
+    ) throws(Failure) -> CMSampleBuffer {
+        guard !payload.isEmpty else { throw .emptyPayload }
+        let byteCount = payload.count
+        let nsData = payload as NSData
+        guard nsData.length == byteCount else {
+            return try make(payload: payload, format: format, timing: timing, attachments: attachments)
+        }
+
+        let retained = Unmanaged.passRetained(nsData)
+        var blockSource = CMBlockBufferCustomBlockSource(
+            version: kCMBlockBufferCustomBlockSourceVersion,
+            AllocateBlock: nil,
+            FreeBlock: { refCon, _, _ in
+                guard let refCon else { return }
+                Unmanaged<NSData>.fromOpaque(refCon).release()
+            },
+            refCon: retained.toOpaque()
+        )
+        var blockBuffer: CMBlockBuffer?
+        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: UnsafeMutableRawPointer(mutating: nsData.bytes),
+            blockLength: byteCount,
+            blockAllocator: nil,
+            customBlockSource: &blockSource,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard blockStatus == kCMBlockBufferNoErr, let blockBuffer else {
+            retained.release()
+            throw .blockBuffer(blockStatus)
+        }
+
+        return try makeSampleBuffer(
+            blockBuffer: blockBuffer,
+            byteCount: byteCount,
+            format: format,
+            timing: timing,
+            attachments: attachments
+        )
+    }
+
+    private static func makeSampleBuffer(
+        blockBuffer: CMBlockBuffer,
+        byteCount: Int,
+        format: CMFormatDescription,
+        timing: CMSampleTimingInfo,
+        attachments: Attachments
+    ) throws(Failure) -> CMSampleBuffer {
         var timing = timing
         var sampleSize = byteCount
         var sampleBuffer: CMSampleBuffer?

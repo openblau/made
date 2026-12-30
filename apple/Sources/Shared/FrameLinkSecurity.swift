@@ -44,6 +44,12 @@ struct FrameLinkPairingStore {
 /// connection, explicitly approved on first use, then proven with an X25519-
 /// derived HMAC before any screen or annotation data is released.
 struct FrameLinkSecureSession {
+    struct SealedParts: Equatable, Sendable {
+        let header: Data
+        let ciphertext: Data
+        let tag: Data
+    }
+
     enum Opened: Equatable {
         case send(Data)
         case pairingRequired(FrameLinkPairingRequest)
@@ -68,6 +74,30 @@ struct FrameLinkSecureSession {
     private static let recordAADPrefix = Data("blau-framelink-record-v1".utf8)
     private static let handshakePrefix = Data("blau-framelink-handshake-v1".utf8)
     private static let aadByteCount = recordAADPrefix.count + 32 + 32 + 8
+    private static let maxReceiveScratchBytes = 1 * 1_024 * 1_024
+
+    /// Two-region `DataProtocol` view so `ChaChaPoly.seal` encrypts a small
+    /// inline packet header + large payload directly without a contiguous copy.
+    private struct TwoPartData: DataProtocol {
+        let first: Data
+        let second: Data
+
+        var regions: [Data] {
+            if first.isEmpty { return second.isEmpty ? [] : [second] }
+            if second.isEmpty { return [first] }
+            return [first, second]
+        }
+
+        var startIndex: Int { 0 }
+        var endIndex: Int { first.count + second.count }
+
+        subscript(position: Int) -> UInt8 {
+            if position < first.count {
+                return first[first.startIndex + position]
+            }
+            return second[second.startIndex + (position - first.count)]
+        }
+    }
 
     private let localKey: Curve25519.KeyAgreement.PrivateKey
     private let localPublicKeyRaw: Data
@@ -85,6 +115,8 @@ struct FrameLinkSecureSession {
     private var receiveKey: SymmetricKey?
     private var sendAAD = Data()
     private var receiveAAD = Data()
+    private var receiveScratch = Data()
+    private var receiveScratchCapacity = 0
     private var outboundSequence: UInt64 = 0
     private var replay = ReplayWindow(size: 4_096)
     private var pendingHello: (key: String, nonce: Data, displayName: String)?
@@ -196,16 +228,39 @@ struct FrameLinkSecureSession {
             guard replay.canAccept(sequence) else { return nil }
             let base = record.startIndex
             let cipherAndTag = record[(base + 9) ..< record.endIndex]
-            var combined = Data(capacity: 12 + cipherAndTag.count)
-            Self.appendNonceBytes(prefix: peerNoncePrefix, sequence: sequence, to: &combined)
-            combined.append(cipherAndTag)
-            guard let box = try? ChaChaPoly.SealedBox(combined: combined) else { return nil }
+            let combinedCount = 12 + cipherAndTag.count
             Self.writeSequence(sequence, into: &receiveAAD)
-            guard let plaintext = try? ChaChaPoly.open(
-                      box,
-                      using: receiveKey,
-                      authenticating: receiveAAD
-                  ),
+            let plaintext: Data?
+            if combinedCount <= Self.maxReceiveScratchBytes {
+                if combinedCount > receiveScratchCapacity {
+                    receiveScratch.reserveCapacity(combinedCount)
+                    receiveScratchCapacity = combinedCount
+                }
+                // Resize in place without `removeAll(keepingCapacity:)` (which
+                // drops Foundation.Data's heap storage back to inline when count
+                // hits 0), keeping steady-state receive allocation-free.
+                receiveScratch.count = combinedCount
+                var rawPrefix = peerNoncePrefix
+                var encodedSequence = sequence.bigEndian
+                receiveScratch.withUnsafeMutableBytes { dst in
+                    withUnsafeBytes(of: &rawPrefix) { src in
+                        UnsafeMutableRawBufferPointer(rebasing: dst[0..<4]).copyMemory(from: src)
+                    }
+                    withUnsafeBytes(of: &encodedSequence) { src in
+                        UnsafeMutableRawBufferPointer(rebasing: dst[4..<12]).copyMemory(from: src)
+                    }
+                    cipherAndTag.withUnsafeBytes { src in
+                        UnsafeMutableRawBufferPointer(rebasing: dst[12..<combinedCount]).copyMemory(from: src)
+                    }
+                }
+                plaintext = Self.openCombined(receiveScratch, using: receiveKey, authenticating: receiveAAD)
+            } else {
+                var combined = Data(capacity: combinedCount)
+                Self.appendNonceBytes(prefix: peerNoncePrefix, sequence: sequence, to: &combined)
+                combined.append(cipherAndTag)
+                plaintext = Self.openCombined(combined, using: receiveKey, authenticating: receiveAAD)
+            }
+            guard let plaintext,
                   replay.accept(sequence) else { return nil }
             return .plaintext(plaintext)
         }
@@ -237,27 +292,108 @@ struct FrameLinkSecureSession {
     }
 
     mutating func seal(_ plaintext: Data) -> Data? {
-        sealRecord(plaintext, includeTCPFrameHeader: false)
-    }
-
-    /// Fuses AEAD record sealing with the 4-byte TCP length prefix into one
-    /// pre-sized allocation, avoiding a redundant full-frame copy in `FrameLink.frame`.
-    mutating func sealFramed(_ plaintext: Data) -> Data? {
-        sealRecord(plaintext, includeTCPFrameHeader: true)
-    }
-
-    private mutating func sealRecord(_ plaintext: Data, includeTCPFrameHeader: Bool) -> Data? {
         guard isAuthenticated,
               plaintext.count <= FrameLink.maxTCPPayloadBytes,
               outboundSequence != UInt64.max,
               let sendKey,
               sendAAD.count == Self.aadByteCount else { return nil }
-        let recordLength = Self.encryptedOverhead + plaintext.count
+
+        let sequence = outboundSequence
+        outboundSequence += 1
+        guard var combined = sealCombined(plaintext, sequence: sequence, sendKey: sendKey) else {
+            return nil
+        }
+        // `ChaChaPoly.SealedBox.combined` is `[nonce(12) | ciphertext | tag(16)]`.
+        // Once `box` is dropped inside `sealCombined`, `combined` is uniquely
+        // referenced, so writing `[0xF2 | sequence(8B)]` into bytes `3..<12`
+        // and slicing from index 3 avoids allocating and copying the full record.
+        let base = combined.startIndex
+        combined[base + 3] = RecordType.encrypted.rawValue
+        var encodedSequence = sequence.bigEndian
+        combined.withUnsafeMutableBytes { dst in
+            withUnsafeBytes(of: &encodedSequence) { src in
+                UnsafeMutableRawBufferPointer(rebasing: dst[4..<12]).copyMemory(from: src)
+            }
+        }
+        return combined[(base + 3)..<combined.endIndex]
+    }
+
+    /// Scatter-gather AEAD sealing returning an inline 13-byte framed header
+    /// (`[wireLen(4B) | 0xF2 | seq(8B)]`, or 9-byte unframed header) plus
+    /// zero-copy `ciphertext` and `tag` slices for direct `NWConnection.batch`
+    /// submission without copying ciphertext+tag into a contiguous record.
+    mutating func sealParts(
+        _ plaintext: Data,
+        includeTCPFrameHeader: Bool = true
+    ) -> SealedParts? {
+        sealParts(prefix: Data(), payload: plaintext, includeTCPFrameHeader: includeTCPFrameHeader)
+    }
+
+    /// Scatter-gather variant that encrypts `[prefix, payload]` directly without
+    /// concatenating a small packet header onto a large HEVC sample buffer.
+    mutating func sealParts(
+        prefix: Data,
+        payload: Data,
+        includeTCPFrameHeader: Bool = true
+    ) -> SealedParts? {
+        let plaintextCount = prefix.count + payload.count
+        guard isAuthenticated,
+              plaintextCount <= FrameLink.maxTCPPayloadBytes,
+              outboundSequence != UInt64.max,
+              let sendKey,
+              sendAAD.count == Self.aadByteCount else { return nil }
+        let recordLength = Self.encryptedOverhead + plaintextCount
         guard !includeTCPFrameHeader || recordLength <= FrameLink.maxSecureRecordBytes,
               let framedLength = UInt32(exactly: recordLength) else { return nil }
 
         let sequence = outboundSequence
         outboundSequence += 1
+        guard let nonce = Self.makeNonce(prefix: localNoncePrefix, sequence: sequence) else { return nil }
+        Self.writeSequence(sequence, into: &sendAAD)
+        let box: ChaChaPoly.SealedBox?
+        if prefix.isEmpty {
+            box = try? ChaChaPoly.seal(payload, using: sendKey, nonce: nonce, authenticating: sendAAD)
+        } else if payload.isEmpty {
+            box = try? ChaChaPoly.seal(prefix, using: sendKey, nonce: nonce, authenticating: sendAAD)
+        } else {
+            box = try? ChaChaPoly.seal(
+                TwoPartData(first: prefix, second: payload),
+                using: sendKey,
+                nonce: nonce,
+                authenticating: sendAAD
+            )
+        }
+        guard let box else { return nil }
+
+        let headerCount = (includeTCPFrameHeader ? FrameLink.headerSize : 0) + 9
+        var header = Data(capacity: headerCount)
+        if includeTCPFrameHeader {
+            var encodedLength = framedLength.bigEndian
+            withUnsafeBytes(of: &encodedLength) { header.append(contentsOf: $0) }
+        }
+        header.append(RecordType.encrypted.rawValue)
+        var encodedSequence = sequence.bigEndian
+        withUnsafeBytes(of: &encodedSequence) { header.append(contentsOf: $0) }
+        return SealedParts(header: header, ciphertext: box.ciphertext, tag: box.tag)
+    }
+
+    /// Fuses AEAD record sealing with the 4-byte TCP length prefix into one
+    /// pre-sized allocation, avoiding a redundant full-frame copy in `FrameLink.frame`.
+    mutating func sealFramed(_ plaintext: Data) -> Data? {
+        guard let parts = sealParts(plaintext, includeTCPFrameHeader: true) else { return nil }
+        var framed = Data(capacity: parts.header.count + parts.ciphertext.count + parts.tag.count)
+        framed.append(parts.header)
+        framed.append(parts.ciphertext)
+        framed.append(parts.tag)
+        return framed
+    }
+
+    @inline(never)
+    private mutating func sealCombined(
+        _ plaintext: Data,
+        sequence: UInt64,
+        sendKey: SymmetricKey
+    ) -> Data? {
         guard let nonce = Self.makeNonce(prefix: localNoncePrefix, sequence: sequence) else { return nil }
         Self.writeSequence(sequence, into: &sendAAD)
         guard let box = try? ChaChaPoly.seal(
@@ -266,19 +402,17 @@ struct FrameLinkSecureSession {
             nonce: nonce,
             authenticating: sendAAD
         ) else { return nil }
+        return box.combined
+    }
 
-        let prefixBytes = includeTCPFrameHeader ? FrameLink.headerSize : 0
-        var record = Data(capacity: prefixBytes + recordLength)
-        if includeTCPFrameHeader {
-            var encodedLength = framedLength.bigEndian
-            withUnsafeBytes(of: &encodedLength) { record.append(contentsOf: $0) }
-        }
-        record.append(RecordType.encrypted.rawValue)
-        var encodedSequence = sequence.bigEndian
-        withUnsafeBytes(of: &encodedSequence) { record.append(contentsOf: $0) }
-        record.append(box.ciphertext)
-        record.append(box.tag)
-        return record
+    @inline(never)
+    private static func openCombined(
+        _ combined: Data,
+        using receiveKey: SymmetricKey,
+        authenticating aad: Data
+    ) -> Data? {
+        guard let box = try? ChaChaPoly.SealedBox(combined: combined) else { return nil }
+        return try? ChaChaPoly.open(box, using: receiveKey, authenticating: aad)
     }
 
     mutating func revokePeer() {
@@ -298,6 +432,8 @@ struct FrameLinkSecureSession {
         receiveKey = nil
         sendAAD.removeAll(keepingCapacity: true)
         receiveAAD.removeAll(keepingCapacity: true)
+        receiveScratch.removeAll(keepingCapacity: false)
+        receiveScratchCapacity = 0
         outboundSequence = 0
         replay.reset()
         // A buffered proof is bound to this connection's transcript. Teardown
@@ -499,5 +635,173 @@ struct FrameLinkSecureSession {
         if status == errSecSuccess { return data }
         var generator = SystemRandomNumberGenerator()
         return Data((0 ..< count).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    }
+}
+
+extension FrameLink {
+    /// Incremental, overflow-safe decoder for the TCP length prefix using a
+    /// `readOffset` cursor and zero-copy slices so 64-frame bursts and large
+    /// HEVC frames avoid per-frame allocations and repeated memmoves.
+    struct StreamDecoder {
+        enum Violation: Error, Equatable {
+            case bufferLimit
+            case invalidLength
+        }
+
+        private var storage = Data()
+        private var readOffset = 0
+        let maxPayloadBytes: Int
+        let maxBufferedBytes: Int
+
+        var buffer: Data {
+            guard readOffset < storage.count else { return Data() }
+            return storage[(storage.startIndex + readOffset) ..< storage.endIndex]
+        }
+
+        private var unreadCount: Int {
+            storage.count - readOffset
+        }
+
+        init(maxPayloadBytes: Int, receiveSlack: Int = 1 << 16) {
+            self.maxPayloadBytes = max(1, maxPayloadBytes)
+            let (sum, overflow) = self.maxPayloadBytes.addingReportingOverflow(receiveSlack)
+            self.maxBufferedBytes = overflow ? self.maxPayloadBytes : sum
+        }
+
+        mutating func append(_ incoming: Data) -> Result<[Data], Violation> {
+            let currentUnread = unreadCount
+            let (newCount, overflow) = currentUnread.addingReportingOverflow(incoming.count)
+            guard !overflow, newCount <= maxBufferedBytes else {
+                storage.removeAll(keepingCapacity: false)
+                readOffset = 0
+                return .failure(.bufferLimit)
+            }
+
+            if currentUnread == 0 {
+                readOffset = 0
+                if !storage.isEmpty { storage = Data() }
+                if incoming.count >= FrameLink.headerSize {
+                    let firstRawLength = Self.readUInt32(incoming, offset: 0)
+                    guard firstRawLength > 0,
+                          let firstLength = Int(exactly: firstRawLength),
+                          firstLength <= maxPayloadBytes else {
+                        return .failure(.invalidLength)
+                    }
+                    let (firstTotal, firstOverflow) = FrameLink.headerSize.addingReportingOverflow(firstLength)
+                    guard !firstOverflow else { return .failure(.invalidLength) }
+                    if incoming.count == firstTotal {
+                        let start = incoming.startIndex + FrameLink.headerSize
+                        return .success([incoming[start ..< incoming.endIndex]])
+                    }
+                    if incoming.count < firstTotal {
+                        storage.reserveCapacity(min(firstTotal, maxBufferedBytes))
+                        storage.append(incoming)
+                        return .success([])
+                    }
+
+                    var packets: [Data] = []
+                    var offset = 0
+                    let incomingCount = incoming.count
+                    let incomingBase = incoming.startIndex
+                    while incomingCount - offset >= FrameLink.headerSize {
+                        let rawLength = Self.readUInt32(incoming, offset: offset)
+                        guard rawLength > 0,
+                              let length = Int(exactly: rawLength),
+                              length <= maxPayloadBytes else {
+                            return .failure(.invalidLength)
+                        }
+                        let (total, totalOverflow) = FrameLink.headerSize.addingReportingOverflow(length)
+                        guard !totalOverflow else { return .failure(.invalidLength) }
+                        guard incomingCount - offset >= total else {
+                            storage.reserveCapacity(min(total, maxBufferedBytes))
+                            break
+                        }
+                        let start = incomingBase + offset + FrameLink.headerSize
+                        packets.append(incoming[start ..< (start + length)])
+                        offset += total
+                    }
+                    if offset < incomingCount {
+                        storage.append(incoming[(incomingBase + offset) ..< incoming.endIndex])
+                    }
+                    return .success(packets)
+                }
+                if !incoming.isEmpty { storage.append(incoming) }
+                return .success([])
+            }
+
+            if readOffset > 0 && (
+                storage.count + incoming.count > maxBufferedBytes
+                    || (readOffset >= 65_536 && readOffset * 2 >= storage.count)
+            ) {
+                let tailStart = storage.startIndex + readOffset
+                var compacted = Data(capacity: min(maxBufferedBytes, max(newCount, currentUnread)))
+                compacted.append(storage[tailStart ..< storage.endIndex])
+                storage = compacted
+                readOffset = 0
+            }
+
+            storage.append(incoming)
+
+            var packets: [Data] = []
+            var offset = readOffset
+            let storageCount = storage.count
+            let storageBase = storage.startIndex
+            while storageCount - offset >= FrameLink.headerSize {
+                let rawLength = Self.readUInt32(storage, offset: offset)
+                guard rawLength > 0,
+                      let length = Int(exactly: rawLength),
+                      length <= maxPayloadBytes else {
+                    storage.removeAll(keepingCapacity: false)
+                    readOffset = 0
+                    return .failure(.invalidLength)
+                }
+                let (total, totalOverflow) = FrameLink.headerSize.addingReportingOverflow(length)
+                guard !totalOverflow else {
+                    storage.removeAll(keepingCapacity: false)
+                    readOffset = 0
+                    return .failure(.invalidLength)
+                }
+                guard storageCount - offset >= total else {
+                    if offset == 0 {
+                        let target = min(total, maxBufferedBytes)
+                        if storage.count < target { storage.reserveCapacity(target) }
+                    }
+                    break
+                }
+                if offset == 0 && total == storageCount {
+                    var completed = Data()
+                    swap(&storage, &completed)
+                    readOffset = 0
+                    let start = completed.startIndex + FrameLink.headerSize
+                    return .success([completed[start ..< completed.endIndex]])
+                }
+                let start = storageBase + offset + FrameLink.headerSize
+                packets.append(storage[start ..< (start + length)])
+                offset += total
+            }
+
+            if offset == storageCount {
+                storage = Data()
+                readOffset = 0
+            } else {
+                readOffset = offset
+            }
+            return .success(packets)
+        }
+
+        mutating func reset() {
+            storage = Data()
+            readOffset = 0
+        }
+
+        private static func readUInt32(_ data: Data, offset: Int) -> UInt32 {
+            data.withUnsafeBytes { raw in
+                var value: UInt32 = 0
+                withUnsafeMutableBytes(of: &value) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset ..< (offset + 4)]))
+                }
+                return UInt32(bigEndian: value)
+            }
+        }
     }
 }

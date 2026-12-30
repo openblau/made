@@ -31,6 +31,23 @@ struct AirPlayPacketDecoder {
     }
 
     mutating func append(_ bytes: UnsafeRawBufferPointer) throws -> [AirPlayPacket] {
+        var result: [AirPlayPacket] = []
+        _ = try append(bytes) { kind, payload in
+            let data = payload.isEmpty ? Data() : Data(payload)
+            result.append(AirPlayPacket(kind: kind, payload: data))
+            return true
+        }
+        return result
+    }
+
+    /// Parse incoming bytes and deliver each packet's payload as a borrowed
+    /// slice directly into the decoder's storage without allocating an
+    /// intermediate `Data` per packet. Stops early when `visit` returns `false`.
+    @discardableResult
+    mutating func append(
+        _ bytes: UnsafeRawBufferPointer,
+        visit: (AirPlayPacket.Kind, UnsafeRawBufferPointer) throws -> Bool
+    ) throws -> Int {
         let incomingCount = bytes.count
         let pendingCount = storage.count - readOffset
         guard incomingCount <= 65_536,
@@ -51,7 +68,7 @@ struct AirPlayPacketDecoder {
             storage.append(base.assumingMemoryBound(to: UInt8.self), count: incomingCount)
         }
         var offset = readOffset
-        var result: [AirPlayPacket] = []
+        var packetCount = 0
         let totalCount = storage.count
         try storage.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
@@ -81,10 +98,15 @@ struct AirPlayPacketDecoder {
                 case .ready, .stopped, .heartbeat, .peerActivity:
                     guard payloadCount == 0 else { throw Failure.invalidPacket }
                 }
-                let payload = payloadCount > 0 ? Data(bytes: payloadBase, count: payloadCount) : Data()
-                result.append(AirPlayPacket(kind: kind, payload: payload))
-                guard result.count <= 1024 else { throw Failure.invalidPacket }
+                packetCount += 1
+                guard packetCount <= 1024 else { throw Failure.invalidPacket }
+                let payloadSlice = UnsafeRawBufferPointer(
+                    start: payloadCount > 0 ? UnsafeRawPointer(payloadBase) : nil,
+                    count: payloadCount
+                )
                 offset += length + 4
+                let shouldContinue = try visit(kind, payloadSlice)
+                if !shouldContinue { break }
             }
         }
         readOffset = offset
@@ -92,7 +114,7 @@ struct AirPlayPacketDecoder {
             storage.removeAll(keepingCapacity: true)
             readOffset = 0
         }
-        return result
+        return packetCount
     }
 
     func finish() throws {
@@ -102,6 +124,10 @@ struct AirPlayPacketDecoder {
 
 enum AirPlayDiscoveryFailure {
     static func message(for payload: Data) -> String {
+        payload.withUnsafeBytes(message(for:))
+    }
+
+    static func message(for payload: UnsafeRawBufferPointer) -> String {
         let code = Int32(bitPattern: payload.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
         switch code {
         case -65570:
@@ -116,94 +142,110 @@ enum AirPlayDiscoveryFailure {
 
 /// Annex B access units supplied by libairplay, never an arbitrary unbounded stream.
 struct AirPlayH264AccessUnit {
+    struct ParsedFrame {
+        let parameterSets: [Data]
+        let isKeyframe: Bool
+    }
+
     let parameterSets: [Data]
     let sample: Data
     let isKeyframe: Bool
 
     init(_ bytes: Data) throws {
-        let count = bytes.count
+        var output = Data()
+        let parsed = try bytes.withUnsafeBytes { rawBuffer in
+            try Self.parse(rawBuffer, into: &output)
+        }
+        parameterSets = parsed.parameterSets
+        sample = output
+        isKeyframe = parsed.isKeyframe
+    }
+
+    /// Convert an Annex-B access unit directly from a borrowed slice into a
+    /// caller-reused AVCC buffer, avoiding per-frame `Data` allocations.
+    static func parse(
+        _ rawBuffer: UnsafeRawBufferPointer,
+        into output: inout Data
+    ) throws -> ParsedFrame {
+        output.removeAll(keepingCapacity: true)
+        let count = rawBuffer.count
         guard count <= AirPlayPacketDecoder.maximumBodyLength else {
             throw AirPlayPacketDecoder.Failure.invalidPacket
         }
+        guard count >= 3,
+              let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+              base[0] == 0, base[1] == 0 else {
+            throw AirPlayPacketDecoder.Failure.invalidPacket
+        }
+        var naluStart: Int
+        if base[2] == 1 {
+            naluStart = 3
+        } else if count >= 4, base[2] == 0, base[3] == 1 {
+            naluStart = 4
+        } else {
+            throw AirPlayPacketDecoder.Failure.invalidPacket
+        }
+
         var sets: [Data] = []
-        var output = Data()
         var keyframe = false
-        try bytes.withUnsafeBytes { rawBuffer in
-            guard count >= 3,
-                  let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                  base[0] == 0, base[1] == 0 else {
-                throw AirPlayPacketDecoder.Failure.invalidPacket
-            }
-            var naluStart: Int
-            if base[2] == 1 {
-                naluStart = 3
-            } else if count >= 4, base[2] == 0, base[3] == 1 {
-                naluStart = 4
-            } else {
-                throw AirPlayPacketDecoder.Failure.invalidPacket
-            }
-
-            var boundaryCount = 1
-            var reservedOutput = false
-            while true {
-                // Find the next start code at or after `naluStart` using NEON-accelerated memchr.
-                var nextOffset = count
-                var nextStart = count
-                var search = naluStart + 2
-                while search < count {
-                    guard let hit = Darwin.memchr(base + search, 0x01, count - search) else {
-                        break
-                    }
-                    let pos = UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
-                    if base[pos - 1] == 0, base[pos - 2] == 0 {
-                        if pos - 3 >= naluStart, base[pos - 3] == 0 {
-                            nextOffset = pos - 3
-                            nextStart = pos + 1
-                        } else {
-                            nextOffset = pos - 2
-                            nextStart = pos + 1
-                        }
-                        break
-                    }
-                    search = pos + 1
+        var boundaryCount = 1
+        var reservedOutput = false
+        while true {
+            // Find the next start code at or after `naluStart` using NEON-accelerated memchr.
+            var nextOffset = count
+            var nextStart = count
+            var search = naluStart + 2
+            while search < count {
+                guard let hit = Darwin.memchr(base + search, 0x01, count - search) else {
+                    break
                 }
-
-                let hasNext = nextOffset < count
-                if hasNext {
-                    guard boundaryCount < 4096 else {
-                        throw AirPlayPacketDecoder.Failure.invalidPacket
+                let pos = UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
+                if base[pos - 1] == 0, base[pos - 2] == 0 {
+                    if pos - 3 >= naluStart, base[pos - 3] == 0 {
+                        nextOffset = pos - 3
+                        nextStart = pos + 1
+                    } else {
+                        nextOffset = pos - 2
+                        nextStart = pos + 1
                     }
-                    boundaryCount += 1
+                    break
                 }
+                search = pos + 1
+            }
 
-                let unitLength = nextOffset - naluStart
-                guard unitLength > 0, base[naluStart] & 0x80 == 0 else {
+            let hasNext = nextOffset < count
+            if hasNext {
+                guard boundaryCount < 4096 else {
                     throw AirPlayPacketDecoder.Failure.invalidPacket
                 }
-                let kind = base[naluStart] & 0x1F
-                if kind == 7 || kind == 8 {
-                    guard unitLength <= 65_536 else {
-                        throw AirPlayPacketDecoder.Failure.invalidPacket
-                    }
-                    sets.append(Data(bytes: base + naluStart, count: unitLength))
-                } else {
-                    if !reservedOutput {
-                        output.reserveCapacity(count - naluStart + 16)
-                        reservedOutput = true
-                    }
-                    if kind == 5 { keyframe = true }
-                    var lengthBE = UInt32(unitLength).bigEndian
-                    withUnsafeBytes(of: &lengthBE) { output.append(contentsOf: $0) }
-                    output.append(base + naluStart, count: unitLength)
-                }
-
-                guard hasNext else { break }
-                naluStart = nextStart
+                boundaryCount += 1
             }
+
+            let unitLength = nextOffset - naluStart
+            guard unitLength > 0, base[naluStart] & 0x80 == 0 else {
+                throw AirPlayPacketDecoder.Failure.invalidPacket
+            }
+            let kind = base[naluStart] & 0x1F
+            if kind == 7 || kind == 8 {
+                guard unitLength <= 65_536 else {
+                    throw AirPlayPacketDecoder.Failure.invalidPacket
+                }
+                sets.append(Data(bytes: base + naluStart, count: unitLength))
+            } else {
+                if !reservedOutput {
+                    output.reserveCapacity(count - naluStart + 16)
+                    reservedOutput = true
+                }
+                if kind == 5 { keyframe = true }
+                var lengthBE = UInt32(unitLength).bigEndian
+                withUnsafeBytes(of: &lengthBE) { output.append(contentsOf: $0) }
+                output.append(base + naluStart, count: unitLength)
+            }
+
+            guard hasNext else { break }
+            naluStart = nextStart
         }
-        parameterSets = sets
-        sample = output
-        isKeyframe = keyframe
+        return ParsedFrame(parameterSets: sets, isKeyframe: keyframe)
     }
 }
 

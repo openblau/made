@@ -851,7 +851,7 @@ final class TranscriptionService: @unchecked Sendable {
             try? session.setCategory(
                 .playAndRecord,
                 mode: .spokenAudio,
-                options: [.allowBluetoothHFP, .defaultToSpeaker]
+                options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
             )
             try? session.setActive(true)
         }
