@@ -21,7 +21,9 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         Section(id: SettingsTab.drones, title: "Drones", symbol: "antenna.radiowaves.left.and.right", tint: .systemIndigo,
                 searchTerms: "Drones remote workers pairing Bonjour"),
         Section(id: SettingsTab.usage, title: "Usage", symbol: "chart.bar", tint: .systemTeal,
-                searchTerms: "Usage subscriptions API credits billing Claude Codex Kimi Grok Cursor Gemini Antigravity setup sign in")
+                searchTerms: "Usage subscriptions API credits billing Claude Codex Kimi Grok Cursor Gemini Antigravity setup sign in"),
+        Section(id: SettingsTab.storage, title: "Storage", symbol: "internaldrive", tint: .systemOrange,
+                searchTerms: "Storage disk logs purge cleanup retention Claude Codex Kimi Grok Cursor Gemini Antigravity Paperclip sessions caches")
     ]
     private let updater: SPUUpdater
     private let droneStore: DroneStore
@@ -291,6 +293,8 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
                     controller = UsageSettingsViewController(defaults: defaults, showsPageHeader: false,
                                                              detector: { .needsSetup($0.signInMessage) })
                 }
+            case SettingsTab.storage:
+                controller = StorageSettingsViewController(automaticallyScans: runsLiveChecks)
             default:
                 controller = GeneralSettingsViewController(
                     updater: updater, identity: identity, onOpenSetup: onOpenSetup,

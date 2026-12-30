@@ -551,11 +551,12 @@ the agent's name until a model is known. Compact composers show the provider
 mark alone. The trigger opens a Liquid Glass card above the composer. A blue
 glass dot marks the current model and reasoning level.
 
-- The right rail opens on the running agent. Select another provider or
-  Favorites to browse its models.
-- Search by name or ID, ignoring case and diacritics. The list shows the first
-  four models and keeps the current selection visible. **Show more** reveals
-  the remaining models. Hover over a row or open its context menu to star it.
+- The right rail opens on the running agent. Hover over an icon to see the
+  provider name. Select another provider or Favorites to browse its models.
+- The list shows up to seven models, including the current selection.
+  **Show more** reveals the remaining models. Search checks all models by
+  name or ID, ignoring case and diacritics. Hover over a row or open its
+  context menu to star it.
 - Drag a row under Favorites to reorder it. Esc during the drag puts it back.
   VoiceOver offers Move Up and Move Down. Search results do not reorder.
 - Click a grid cell to select a model and reasoning level together. Models

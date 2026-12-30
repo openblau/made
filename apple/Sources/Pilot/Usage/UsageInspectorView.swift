@@ -7,6 +7,7 @@ enum SettingsTab {
     static let sidebar = "sidebar"
     static let usage = "usage"
     static let drones = "drones"
+    static let storage = "storage"
 }
 
 enum UsageResetCountdown {
