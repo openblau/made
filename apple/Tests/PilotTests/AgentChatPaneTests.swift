@@ -59,11 +59,17 @@ struct AgentChatPaneTests {
         } else {
             try await harness.waitUntil { harness.session.queuedPrompt == "Also check lint" }
             harness.layout()
-            #expect(!controller.composerChip.isHidden)
-            #expect(controller.composerChip.label.stringValue == "Queued for next turn")
-            #expect(!controller.composerChip.removeButton.isHidden)
-            controller.composerChip.removeButton.performClick(nil)
+            #expect(controller.composerChip.isHidden)
+            func queuedRow() -> Int? { controller.timeline.rows.firstIndex { $0.id.hasSuffix(AgentChatPaneViewController.queuedPromptID) } }
+            try await harness.waitUntil { queuedRow() != nil }
+            harness.layout()
+            let row = try #require(queuedRow())
+            #expect(row == controller.timeline.rows.count - 1, "The queued prompt waits at the end of the conversation")
+            let bubble = try #require(controller.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? UserBubbleCellView)
+            #expect(bubble.captionLabel.stringValue == "Queued for after this turn" && bubble.bubble.fill == nil)
+            bubble.removeButton?.performClick(nil)
             #expect(harness.session.queuedPrompt == nil)
+            try await harness.waitUntil { queuedRow() == nil }
         }
         try await harness.waitUntil { harness.composer.string.isEmpty }
 
@@ -80,6 +86,22 @@ struct AgentChatPaneTests {
         try await harness.waitUntil { harness.session.phase == .ready && controller.stopButton.isHidden }
         harness.layout()
         #expect(send.mode == .send)
+    }
+
+    @Test("A subagent named after the root agent still says who is asking")
+    func approvalNamesASubagent() async throws {
+        let harness = try Harness(steering: false, #"""
+        read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"c1","title":"Claude","state":{"state":"running"}}}}'
+        printf '%s\n' '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"c1","toolCall":{"toolCallId":"t1","title":"Push branch","kind":"execute","rawInput":{"command":"git push origin main"}},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}'
+        read -r _
+        """#)
+        defer { harness.close() }
+        try await harness.sendPrompt("Ship it")
+        let card = harness.controller.approvalCard
+        try await harness.waitUntil { !card.isHidden }
+        #expect(card.headerLabel.stringValue == "Claude is asking for permission")
+        #expect(!card.headerLabel.isHidden)
     }
 
     @Test("Approvals dock above the composer, never take focus, and become inline records once decided")
@@ -128,7 +150,7 @@ struct AgentChatPaneTests {
         #expect(harness.controller.table.view(atColumn: 0, row: recordRow, makeIfNecessary: true) is ApprovalRecordView)
     }
 
-    @Test("Auto-approve sits at the top right above the input once a session runs, asks first, and marks what it answers")
+    @Test("Auto-approve sits beside the attachment button once a session runs, asks first, and marks what it answers")
     func autoApproveSwitch() async throws {
         let harness = try Harness(steering: false, #"""
         read -r _
@@ -154,7 +176,7 @@ struct AgentChatPaneTests {
         let card = controller.approvalCard
         try await harness.waitUntil { !card.isHidden && harness.session.pendingPermission != nil }
         harness.layout()
-        #expect(!control.isHidden && !controller.composerTopRow.isHidden)
+        #expect(!control.isHidden && controller.composerTopRow.isHidden)
         #expect(control.toggle.state == .off, "Off by default")
         #expect(control.label.stringValue == "Auto-approve")
         #expect(control.toggle.controlSize == .mini)
@@ -162,13 +184,15 @@ struct AgentChatPaneTests {
         #expect(control.toggle.accessibilityIdentifier() == "agent-chat.auto-approve")
         #expect(control.toggle.accessibilityLabel() == "Auto-approve requests")
         #expect(harness.identified("agent-chat.auto-approve") === control.toggle)
-        // Top right of the composer, directly above the input.
+        // In the row of controls beneath the input, switch before label.
         let root = controller.view
         let input = try #require(harness.composer.enclosingScrollView)
         let switchFrame = root.convert(control.bounds, from: control)
         let inputFrame = root.convert(input.bounds, from: input)
-        #expect(switchFrame.minY >= inputFrame.maxY, "Above the input")
-        #expect(abs(switchFrame.maxX - inputFrame.maxX) <= 1, "Right-aligned with the input")
+        let attach = try #require(harness.identified("agent-chat.attach"))
+        #expect(switchFrame.maxY <= inputFrame.minY, "Below the input")
+        #expect(switchFrame.minX >= root.convert(attach.bounds, from: attach).maxX)
+        #expect(control.convert(control.toggle.bounds, from: control.toggle).maxX <= control.convert(control.label.bounds, from: control.label).minX)
         #expect(switchFrame.height > 0 && switchFrame.width > 0)
 
         // Cancel on the sheet reverts the switch and leaves the card.
@@ -256,12 +280,12 @@ struct AgentChatPaneTests {
         #expect(!(trigger.toolTip ?? "").contains("Context"))
     }
 
-    @Test("Transcript rows line up with the composer card's leading and trailing edges")
-    func transcriptEdgesMatchComposer() async throws {
+    @Test("Transcript rows sit evenly inside the composer card's edges, closer in a narrow pane", arguments: [(560, 16), (420, 8)] as [(CGFloat, CGFloat)])
+    func transcriptEdgesFollowComposer(width: CGFloat, inset: CGFloat) async throws {
         let tools = (1...5).map { index in
             #"update '{"sessionUpdate":"tool_call","toolCallId":"e\#(index)","title":"Read file\#(index).swift","kind":"read","status":"completed","rawInput":{"file_path":"/repo/file\#(index).swift"}}'"#
         }.joined(separator: "\n")
-        let harness = try Harness(steering: false, "read -r _\n" + tools + "\n" + #"""
+        let harness = try Harness(steering: false, width: width, "read -r _\n" + tools + "\n" + #"""
         update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All five files read."}}'
         printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
         read -r _
@@ -277,13 +301,20 @@ struct AgentChatPaneTests {
         let controller = harness.controller
         let root = controller.view
         let composer = try #require(harness.identified("agent-chat.composer-card"))
-        let composerFrame = root.convert(composer.bounds, from: composer)
+        let composerFrame = root.convert(composer.bounds, from: composer).insetBy(dx: inset, dy: 0)
         #expect(controller.transcriptScroll.scrollerStyle == .overlay, "The scroller never narrows the rows")
         let rows = controller.timeline.rows
         let cardRow = try #require(rows.firstIndex { if case .activity = $0 { true } else { false } })
         let card = try #require(controller.table.view(atColumn: 0, row: cardRow, makeIfNecessary: true) as? ActivityCardView)
+        #expect(card.chrome.isHidden, "A collapsed group is one plain line")
+        let header = root.convert(card.header.bounds, from: card.header)
+        #expect(abs(header.minX - composerFrame.minX) < 0.5, "Header leading \(header.minX) vs composer \(composerFrame.minX)")
+        guard case .activity(let group) = rows[cardRow] else { return }
+        controller.timeline.toggleExpanded(group.id)
+        harness.layout()
+        #expect(!card.chrome.isHidden)
         let chrome = root.convert(card.chrome.bounds, from: card.chrome)
-        #expect(abs(chrome.minX - composerFrame.minX) < 0.5, "Card leading \(chrome.minX) vs composer \(composerFrame.minX)")
+        #expect(abs(chrome.minX - composerFrame.minX - ActivityHeaderView.labelX) < 0.5, "The card starts under the header's label")
         #expect(abs(chrome.maxX - composerFrame.maxX) < 0.5, "Card trailing \(chrome.maxX) vs composer \(composerFrame.maxX)")
         let userRow = try #require(rows.firstIndex { if case .user = $0 { true } else { false } })
         let bubble = try #require(controller.table.view(atColumn: 0, row: userRow, makeIfNecessary: true) as? UserBubbleCellView)
@@ -351,6 +382,127 @@ struct AgentChatPaneTests {
         #expect(harness.window.firstResponder === controller.table, "Shift-Tab from the composer focuses the transcript")
         // Type-select never steals letters from the cursor.
         #expect(!controller.table.allowsTypeSelect)
+    }
+
+    // MARK: Questions
+
+    /// Ends its turn with four questions, then answers one more prompt.
+    private static let questionScript = #"""
+    read -r _
+    update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I read the settings and the daemon.\n\nWhere should feature flags be stored and evaluated?\n- [1] (Recommended) Shared across app and orbitd (registry in orbit-types, persisted in orbitd with HTTP/agent action + env override)\n- [2] App-local only (persisted in a JSON file beside config.json like admin.json, UI-only)\n- [3] App-local plus daemon-synced preferences (read locally on launch, synced to orbitd)\n\nHow should \"Feature Flags\" appear under Settings & Tools in dev builds (debug or ORBIT_VARIANT=dev)?\n- [1] (Recommended) Its own page in the sidebar\n- [2] A section inside Advanced\n\nWhat flag types and controls do you need for v1?\n- [1] Boolean toggles only\n- [2] (Recommended) Boolean + multi-variant (enum/string) flags + Reset to defaults\n\nWhat initial flags should be included in this first pass?\n- [1] (Recommended) New session sidebar\n- [2] Agent traces\n- [3] Specific flags I want to test right now (specify in Other)"}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+    read -r _
+    update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"On it."}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+    read -r _
+    """#
+
+    @Test("A wide pane asks every question in the transcript and sends the answers without touching the composer")
+    func questionsInTheTranscript() async throws {
+        let harness = try Harness(steering: false, width: 760, Self.questionScript)
+        defer { harness.close() }
+        let controller = harness.controller
+        try await harness.sendPrompt("Add feature flags")
+        try await harness.waitUntil { controller.questions.active != nil && !controller.timeline.questionForms.isEmpty }
+        harness.layout()
+        let form = try #require(controller.questions.active)
+        #expect(!controller.questions.isDocked && !form.compact)
+        #expect(form.isDescendant(of: controller.table))
+        #expect(controller.timeline.rows.map(\.id).suffix(2).last == "questions-" + form.draft.set.key)
+        guard case .prose(let introduction)? = controller.timeline.rows.dropLast().last else { Issue.record("no introduction"); return }
+        #expect(introduction.content == .assistant("I read the settings and the daemon."))
+        #expect(harness.composer.placeholder == "Or answer in your own words")
+        #expect(form.draft.isComplete, "Recommended answers are chosen from the start")
+        try await captureReview(harness, name: "agent-chat-questions-wide")
+
+        // A field in the table takes the click that a table would normally keep.
+        let field = try #require(harness.identified("agent-chat.questions.3.custom") as? NSTextField)
+        #expect(controller.table.validateProposedFirstResponder(field, for: nil))
+        field.stringValue = "sync-preview"
+        field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+        harness.type("half a thought")
+        let send = try #require(harness.identified("agent-chat.questions.next") as? NSButton)
+        #expect(send.title == "Send Answers" && send.isEnabled)
+        let openHeight = form.height(for: 700)
+        send.performClick(nil)
+        #expect(form.state == .sent && form.height(for: 700) < openHeight)
+        let reply = "1. [1] Shared across app and orbitd\n2. [1] Its own page in the sidebar\n"
+            + "3. [2] Boolean + multi-variant (enum/string) flags + Reset to defaults\n4. [1] New session sidebar, Other: sync-preview"
+        #expect(harness.session.transcript.items.contains { $0.content == .user(reply) })
+        #expect(harness.composer.string == "half a thought", "The unsent draft survives")
+        try await harness.waitUntil { controller.timeline.followsOutput }
+        try await harness.waitUntil { harness.session.transcript.items.contains { $0.content == .assistant("On it.") } && harness.session.phase == .ready }
+        try await harness.waitUntil { controller.questions.active == nil && harness.composer.placeholder == "Ask anything" }
+        harness.layout()
+        let row = try #require(controller.timeline.rows.firstIndex { if case .questions = $0 { true } else { false } })
+        #expect(form.isDescendant(of: controller.table), "The answered form stays in the conversation")
+        #expect(abs(controller.table.rect(ofRow: row).height - form.height(for: form.bounds.width)) <= 9)
+        let controls = harness.descendants(of: form).compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+        #expect(controls.allSatisfy { !$0.isEnabled })
+        try await captureReview(harness, name: "agent-chat-questions-sent")
+    }
+
+    @Test("A narrow pane docks one question at a time where the composer was")
+    func questionsInTheDock() async throws {
+        let harness = try Harness(steering: false, width: 420, Self.questionScript)
+        defer { harness.close() }
+        let controller = harness.controller
+        try await harness.sendPrompt("Add feature flags")
+        try await harness.waitUntil { controller.questions.isDocked }
+        harness.layout()
+        let form = try #require(controller.questions.active)
+        let composerCard = try #require(harness.identified("agent-chat.composer-card"))
+        #expect(form.compact && composerCard.isHidden && !controller.questions.dock.isHidden)
+        #expect(!controller.timeline.rows.contains { if case .questions = $0 { true } else { false } })
+        #expect(harness.window.firstResponder !== harness.composer)
+        #expect(controller.questions.dock.bounds.height <= controller.view.bounds.height * 0.66 + 1)
+        func button(_ name: String) throws -> NSButton { try #require(harness.identified("agent-chat.questions." + name) as? NSButton) }
+        #expect(try !button("back").isEnabled && button("next").title == "Next")
+        try await captureReview(harness, name: "agent-chat-questions-narrow")
+        #expect(harness.identified("agent-chat.questions.1.0") == nil, "Hidden questions are out of the key loop")
+        try button("next").performClick(nil)
+        harness.layout()
+        #expect(form.draft.page == 1 && harness.identified("agent-chat.questions.1.0") != nil)
+        try button("1.1").performClick(nil)
+        try button("back").performClick(nil)
+        #expect(form.draft.page == 0)
+
+        // Resizing moves the same form, with its answers, between the two places.
+        harness.window.setContentSize(NSSize(width: 800, height: 720))
+        harness.layout()
+        try await harness.waitUntil { !controller.questions.isDocked && !composerCard.isHidden }
+        harness.layout()
+        #expect(form.isDescendant(of: controller.table) && form.draft.answers[1].selections == [1])
+        harness.window.setContentSize(NSSize(width: 420, height: 720))
+        harness.layout()
+        try await harness.waitUntil { controller.questions.isDocked && composerCard.isHidden }
+        for _ in 0..<3 { try button("next").performClick(nil) }
+        #expect(try button("next").title == "Send Answers")
+        try button("next").performClick(nil)
+        try await harness.waitUntil { !controller.questions.isDocked && !composerCard.isHidden }
+        #expect(form.state == .sent)
+        try await harness.waitUntil { harness.window.firstResponder === harness.composer }
+        #expect(harness.session.transcript.items.contains { if case .user(let text) = $0.content { text.contains("2. [2] A section inside Advanced") } else { false } })
+    }
+
+    @Test("Writing a message instead of using the docked form brings the composer back and closes the questions")
+    func questionsAnsweredInTheComposer() async throws {
+        let harness = try Harness(steering: false, width: 420, Self.questionScript)
+        defer { harness.close() }
+        let controller = harness.controller
+        try await harness.sendPrompt("Add feature flags")
+        try await harness.waitUntil { controller.questions.isDocked }
+        harness.layout()
+        let form = try #require(controller.questions.active)
+        try #require(harness.identified("agent-chat.questions.write") as? NSButton).performClick(nil)
+        harness.layout()
+        #expect(!controller.questions.isDocked && harness.window.firstResponder === harness.composer)
+        #expect(controller.timeline.rows.contains { if case .questions = $0 { true } else { false } }, "The questions stay readable")
+        harness.type("Keep it all local for now")
+        harness.composer.keyDown(with: try key(36, "\r"))
+        try await harness.waitUntil { form.state == .answeredInComposer }
+        #expect(form.draft.answered == 0, "Nothing looks chosen that was never sent")
+        #expect(controller.questions.active == nil)
     }
 
     private func key(_ code: UInt16, _ characters: String, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {

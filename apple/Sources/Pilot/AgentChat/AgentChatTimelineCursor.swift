@@ -59,7 +59,7 @@ final class AgentChatTimelineCursor {
                 }
             case .approvalRecord(let item), .plan(let item):
                 stops.append((index, .record(key: item.key)))
-            case .user, .prose, .notice:
+            case .user, .prose, .questions, .notice:
                 continue
             }
         }
@@ -164,7 +164,7 @@ final class AgentChatTimelineCursor {
             view = (cell as? ActivityCardView)?.stepViews[key]
         case .card:
             let card = cell as? ActivityCardView
-            view = card?.chrome.isHidden == false ? card?.chrome : card
+            view = card?.header.isHidden == false ? card?.header : card
         case .chip(let child, _):
             view = (cell as? ActivityCardView)?.rosterViews.values.compactMap { $0.chipViews[child] }.first
         case .record:

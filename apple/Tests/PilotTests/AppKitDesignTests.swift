@@ -366,6 +366,8 @@ struct AppKitDesignTests {
         tab.refresh()
         #expect(icon.image !== image)
         #expect(title.stringValue.contains("Agent"))
+        #expect(icon.isHidden, "A chat names its agent instead of showing an icon")
+        #expect(descendants(tab).compactMap { $0 as? NSTextField }.contains { $0.stringValue == AgentChatPaneStore.agent(for: pane.id).displayName })
         pane.isCollapsed = true
         tab.refresh()
         #expect(tab.accessibilityValue() as? String == "Collapsed")

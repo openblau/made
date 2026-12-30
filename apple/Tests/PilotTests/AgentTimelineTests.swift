@@ -101,6 +101,7 @@ struct AgentTimelineTests {
             switch row {
             case .user: "user"
             case .prose: "prose"
+            case .questions: "questions"
             case .activity(let group): "activity(\(group.members.count))"
             case .approvalRecord: "record"
             case .plan: "plan"
@@ -220,7 +221,7 @@ struct AgentTimelineTests {
         #expect(first[1].lifecycle == .done)
         #expect(second[0].lifecycle == .failed)
         #expect(group.failedCount == 1)
-        #expect(group.summary == "Coordinated agents", "3 agents of 5 counted steps dominate")
+        #expect(group.summary == "Coordinating agents", "3 agents of 5 counted steps dominate")
         #expect(group.rosterEntries.count == 3)
         #expect(group.hasAgents)
         #expect(group.failedMembers.map(\.id) == ["roster-c"])
@@ -373,7 +374,7 @@ struct AgentTimelineTests {
         #expect(header.segments.map(\.role) == [.summary, .steps, .failed, .stopped, .duration])
         #expect(header.segments.filter(\.isTruncatable).map(\.role) == [.summary])
         let live = try onlyGroup(project([user("u"), tool("1", status: .inProgress, start: 0)], running: true))
-        #expect(live.header(now: now.addingTimeInterval(65)).text == "Ran commands · 1 step · 1m 05s")
+        #expect(live.header(now: now.addingTimeInterval(65)).text == "Running commands · 1 step · 1m 05s", "A live group speaks in the present")
         let replayed = try onlyGroup(project([user("u"), tool("1", start: 0, end: 9)], replaying: true))
         #expect(replayed.header(now: now).text == "Ran commands · 1 step", "no durations for replayed history")
         #expect(replayed.startedAt == nil)
@@ -398,6 +399,27 @@ struct AgentTimelineTests {
         #expect(try summary(["TodoWrite"]) == "Worked")
         let thoughts = try onlyGroup(project([user("u"), thought("t", "x", ended: true), prose("p")]))
         #expect(thoughts.summary == "Thought")
+    }
+
+    @Test
+    func autoApprovedRecordsFoldIntoTheirSteps() throws {
+        func record(_ id: String, call: String?, auto: Bool = true) -> AgentChatItem {
+            var item = approval(id, toolCallID: call, decision: .chose(optionID: "a", name: "Allow", allows: true), revision: 4)
+            if case .approval(var approval) = item.content {
+                approval.autoApproved = auto
+                item.content = .approval(approval)
+            }
+            return item
+        }
+        let rows = project([user("u"), tool("1"), record("a1", call: "1"), tool("2"), record("a2", call: "2", auto: false),
+                            record("a3", call: "missing"), prose("p")])
+        let group = try onlyGroup(rows)
+        #expect(group.autoApprovedCalls == ["1"])
+        #expect(group.autoApprovedLabel == "1 request auto-approved", "The step has no execute kind")
+        #expect(group.revision == 4, "The mark re-renders the card")
+        #expect(!group.rendersInline, "The count needs its header")
+        let records = rows.compactMap { if case .approvalRecord(let item) = $0 { item.id } else { nil } }
+        #expect(records == ["a2", "a3"], "The user's own decisions and orphans stay visible")
     }
 
     // MARK: Weight

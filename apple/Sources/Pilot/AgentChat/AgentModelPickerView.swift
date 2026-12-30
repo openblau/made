@@ -953,12 +953,13 @@ final class AgentModelPickerRootView: NSView {
     }
 }
 
-/// The composer capsule: `{brand} {model} {reasoning}` ("6.1 Sol Low"),
-/// collapsing to the brand mark alone in compact composers.
+/// The composer's model menu: `{model} {reasoning}` ("6.1 Sol Low") and an
+/// up-down chevron, collapsing to the brand mark alone in compact composers.
 @MainActor
 final class AgentModelTriggerButton: NSButton {
     let glyph = AgentModelPickerBrand.imageView(pointSize: 14)
     let label = AgentChatText.makeLabel()
+    private let chevron = NSImageView(image: NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil) ?? NSImage())
     private(set) var compact = false
     private(set) var agent: ChatAgent = .claude
 
@@ -971,8 +972,7 @@ final class AgentModelTriggerButton: NSButton {
         imagePosition = .noImage
         setButtonType(.momentaryPushIn)
         focusRingType = .exterior
-        addSubview(glyph)
-        addSubview(label)
+        for view in [glyph, label, chevron] as [NSView] { addSubview(view) }
         setAccessibilityIdentifier("agent-chat.agent")
         setAccessibilityLabel("Model and provider")
     }
@@ -986,8 +986,12 @@ final class AgentModelTriggerButton: NSButton {
         glyph.symbolConfiguration = .init(pointSize: 18 * scale, weight: .regular)
         glyph.contentTintColor = AgentModelPickerBrand.tint(for: agent, emphasized: true)
         let text = [modelName ?? agent.displayName, reasoning].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " ")
-        AgentChatText.apply(label, text: text, font: AgentChatText.font(13, .medium), color: .textPrimary)
+        AgentChatText.apply(label, text: text, font: AgentChatText.font(13), color: .textPrimary)
+        chevron.symbolConfiguration = .init(pointSize: 9 * scale, weight: .semibold)
+        chevron.contentTintColor = AgentChatPalette.color(.textMuted)
+        glyph.isHidden = !compact
         label.isHidden = compact
+        chevron.isHidden = compact
         setAccessibilityValue(text)
         toolTip = [agent.displayName, text].joined(separator: " · ")
         invalidateIntrinsicContentSize()
@@ -996,22 +1000,27 @@ final class AgentModelTriggerButton: NSButton {
     }
 
     private var scale: CGFloat { CGFloat(PilotUIZoomController.shared.factor) }
+    private static let inset: CGFloat = 6
+    private static let chevronGap: CGFloat = 4
+    private static let chevronWidth: CGFloat = 10
 
     override var intrinsicContentSize: NSSize {
         let height = 28 * scale
         guard !compact else { return NSSize(width: height, height: height) }
         let text = AgentModelPickerDrawing.fit(label).width
-        return NSSize(width: 12 * scale + 18 * scale + 6 * scale + text + 13 * scale, height: height)
+        return NSSize(width: text + (Self.inset * 2 + Self.chevronGap + Self.chevronWidth) * scale, height: height)
     }
 
     override func layout() {
         super.layout()
         let size = 18 * scale
-        let glyphX = compact ? (bounds.width - size) / 2 : 12 * scale
-        glyph.frame = NSRect(x: glyphX, y: (bounds.height - size) / 2, width: size, height: size)
+        glyph.frame = NSRect(x: (bounds.width - size) / 2, y: (bounds.height - size) / 2, width: size, height: size)
         let height = AgentModelPickerDrawing.fit(label).height
-        let x = glyph.frame.maxX + 6 * scale
-        label.frame = NSRect(x: x, y: (bounds.height - height) / 2, width: max(0, bounds.width - x - 13 * scale), height: height)
+        let chevronWidth = Self.chevronWidth * scale
+        chevron.frame = NSRect(x: bounds.width - Self.inset * scale - chevronWidth, y: (bounds.height - size) / 2, width: chevronWidth, height: size)
+        let x = Self.inset * scale
+        label.frame = NSRect(x: x, y: (bounds.height - height) / 2,
+                             width: max(0, chevron.frame.minX - Self.chevronGap * scale - x), height: height)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -1029,6 +1038,7 @@ final class AgentModelTriggerButton: NSButton {
     override func drawFocusRingMask() { capsulePath.fill() }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard isHighlighted || compact else { return }
         NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.14 : 0.07).setFill()
         capsulePath.fill()
     }

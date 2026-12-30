@@ -250,36 +250,26 @@ final class AgentChatBackgroundView: NSView {
     }
 }
 
-/// Optional native tab accessory; it observes only agent identity and phase.
+/// The agent's name in the pane's tab, with a spinner while it works. It
+/// observes only agent identity and phase.
 @MainActor
 final class AgentChatTabBadge: NSView {
     let paneID: UUID
     private let label = NSTextField(labelWithString: "")
-    private let badge = NSView()
     private let spinner = NSProgressIndicator()
     private var generation = 0
-    private var tint: NSColor = .clear
 
     init(paneID: UUID) {
         self.paneID = paneID
         super.init(frame: .zero)
-        label.font = PilotTypography.font(size: 10, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        updateFont()
         spinner.style = .spinning
         spinner.controlSize = .mini
         spinner.isDisplayedWhenStopped = false
-        badge.wantsLayer = true
-        badge.layer?.cornerRadius = 7
-        label.translatesAutoresizingMaskIntoConstraints = false
-        badge.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -6),
-            label.topAnchor.constraint(equalTo: badge.topAnchor, constant: 2),
-            label.bottomAnchor.constraint(equalTo: badge.bottomAnchor, constant: -2),
-        ])
-        let stack = NSStackView(views: [badge, spinner])
+        let stack = NSStackView(views: [spinner, label])
         stack.orientation = .horizontal
-        stack.spacing = 4
+        stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -288,10 +278,7 @@ final class AgentChatTabBadge: NSView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        let agent = AgentChatPaneStore.agent(for: paneID)
-        label.stringValue = agent.displayName
-        tint = (agent.provider.map { AgenticUseModelPalette.providerColor(for: $0) } ?? NSColor.systemIndigo).withAlphaComponent(0.15)
-        updateBackground()
+        label.stringValue = AgentChatPaneStore.agent(for: paneID).displayName
         NotificationCenter.default.addObserver(self, selector: #selector(updateFont), name: .cockpitUIZoomDidChange, object: nil)
     }
 
@@ -309,8 +296,6 @@ final class AgentChatTabBadge: NSView {
             let session = AgentChatRegistry.shared.existingSession(for: paneID)
             let agent = session?.agent ?? AgentChatPaneStore.agent(for: paneID)
             label.stringValue = agent.displayName
-            tint = (agent.provider.map { AgenticUseModelPalette.providerColor(for: $0) } ?? NSColor.systemIndigo).withAlphaComponent(0.15)
-            updateBackground()
             if session?.isWorking == true { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         } onChange: { [weak self] in
             Task { @MainActor in
@@ -320,16 +305,7 @@ final class AgentChatTabBadge: NSView {
         }
     }
 
-    @objc private func updateFont() { label.font = PilotTypography.font(size: 10, weight: .semibold) }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateBackground()
-    }
-
-    private func updateBackground() {
-        effectiveAppearance.performAsCurrentDrawingAppearance { badge.layer?.backgroundColor = tint.cgColor }
-    }
+    @objc private func updateFont() { label.font = PilotTypography.font(size: 12) }
 
     isolated deinit { NotificationCenter.default.removeObserver(self) }
 }
