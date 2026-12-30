@@ -64,8 +64,10 @@ let package = Package(
             path: "apple/Sources/Shared/SecureChannel",
             exclude: [
                 "ActiveConnection.swift",
+                "CloudflareTunnelRuntime.swift",
                 "ConnectionState.swift",
                 "DeviceIdentity.swift",
+                "NoiseWebSocketTransport.swift",
                 "ReliableMessenger.swift",
                 "SecureChannelCore.swift",
                 "SecureChannelDeadline.swift",
@@ -73,6 +75,7 @@ let package = Package(
                 "SecureIdentity.swift",
                 "SecurePairingStore.swift",
                 "SignalingClient.swift",
+                "SignedReachabilityHint.swift",
             ],
             sources: [
                 "CryptoCore.swift",
