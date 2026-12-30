@@ -37,12 +37,14 @@ struct AgentChatColorway: Equatable, Sendable {
         // control. Only text and status colors follow the shell.
         let darkCard: UInt32 = 0x2B2B2B, lightCard: UInt32 = 0xFFFFFF
         let darkHover: UInt32 = 0x343434, lightHover: UInt32 = 0xF0F0F0
-        let darkBubble: UInt32 = 0x383838, lightBubble: UInt32 = 0xE8E8E8
+        // The light pane is a gray near 0xE7E7E7, not white, so prompts are darker.
+        let darkBubble: UInt32 = 0x383838, lightBubble: UInt32 = 0xD8D8D8
+        let darkControl: UInt32 = 0x484848, lightControl: UInt32 = 0xCACACA
         let darkField: UInt32 = 0x1F1F1F, lightField: UInt32 = 0xFFFFFF
         let darkCardBorder: UInt32 = 0x3D3D3D, lightCardBorder: UInt32 = 0xDCDCDC
 
         let allDarkSurfaces = [darkThread, darkCard, darkHover, darkBubble, darkField]
-        let allLightSurfaces = [lightThread, lightCard, lightHover, lightBubble, lightField]
+        let allLightSurfaces = [lightThread, lightCard, lightHover, lightBubble, lightField, lightControl]
 
         // Primary text: adopt the user's shell foreground when it fits the appearance.
         let darkPrimarySeed: UInt32
@@ -140,7 +142,7 @@ struct AgentChatColorway: Equatable, Sendable {
             hover: .init(light: lightHover, dark: darkHover),
             userBubble: .init(light: lightBubble, dark: darkBubble),
             field: .init(light: lightField, dark: darkField),
-            control: .init(light: 0xD9D9D9, dark: 0x484848),
+            control: .init(light: lightControl, dark: darkControl),
             textPrimary: .init(light: lightPrimary, dark: darkPrimary),
             textMuted: .init(light: lightMuted, dark: darkMuted),
             codeText: .init(light: lightCode, dark: darkCode),
