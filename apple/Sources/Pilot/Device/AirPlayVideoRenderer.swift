@@ -1,23 +1,63 @@
 import AVFoundation
 import AppKit
+import CoreMedia
+
+/// Narrow seam over `AVSampleBufferVideoRenderer` so unit tests can inspect
+/// enqueued sample metadata (PTS, `kCMSampleAttachmentKey_NotSync`) and drive
+/// sleep/wake recovery (`requiresFlushToResumeDecoding`) without live hardware.
+protocol AirPlaySampleSink: AnyObject {
+    var status: AVQueuedSampleBufferRenderingStatus { get }
+    var requiresFlushToResumeDecoding: Bool { get }
+    var isReadyForMoreMediaData: Bool { get }
+    func flushMedia(removingDisplayedImage: Bool)
+    func enqueue(_ sampleBuffer: CMSampleBuffer)
+}
+
+extension AVSampleBufferVideoRenderer: AirPlaySampleSink {
+    func flushMedia(removingDisplayedImage: Bool) {
+        flush(removingDisplayedImage: removingDisplayedImage, completionHandler: nil)
+    }
+}
 
 /// The layer is mounted by AppKit; its sampleBufferRenderer and all decoder
 /// state are used only on the receiver's dedicated queue, never the main actor.
 final class AirPlayVideoRenderer: @unchecked Sendable {
-    let layer = AVSampleBufferDisplayLayer()
+    let layer: AVSampleBufferDisplayLayer
+    private let sink: any AirPlaySampleSink
+    private let clock: @Sendable () -> CMTime
     private var sps = Data()
     private var pps = Data()
+    /// Pooled AVCC conversion buffer reused across frames to avoid a heap
+    /// allocation per frame on the video hot path.
+    private var avccBuffer = Data()
     private var format: CMVideoFormatDescription?
     private var formatDimensionsValid = false
     private var needsKeyframe = true
+    private var lastPTS: CMTime = .invalid
 
-    @MainActor init() {
+    @MainActor convenience init() {
+        let layer = AVSampleBufferDisplayLayer()
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = NSColor.black.cgColor
+        self.init(layer: layer, sink: layer.sampleBufferRenderer)
+    }
+
+    init(
+        layer: AVSampleBufferDisplayLayer,
+        sink: any AirPlaySampleSink,
+        clock: @escaping @Sendable () -> CMTime = { CMClockGetTime(CMClockGetHostTimeClock()) }
+    ) {
+        self.layer = layer
+        self.sink = sink
+        self.clock = clock
     }
 
     func consume(_ payload: Data) throws -> Bool {
-        let packet = try AirPlayH264AccessUnit(payload)
+        try payload.withUnsafeBytes { try consume($0) }
+    }
+
+    func consume(_ payload: UnsafeRawBufferPointer) throws -> Bool {
+        let packet = try AirPlayH264AccessUnit.parse(payload, into: &avccBuffer)
         var changed = false
         for parameter in packet.parameterSets {
             if parameter.first.map({ $0 & 0x1F }) == 7, parameter != sps {
@@ -39,43 +79,59 @@ final class AirPlayVideoRenderer: @unchecked Sendable {
                 formatDimensionsValid = false
             }
             needsKeyframe = true
-            layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+            sink.flushMedia(removingDisplayedImage: true)
         }
-        guard let format, !packet.sample.isEmpty else { return false }
+        guard let format, !avccBuffer.isEmpty else { return false }
         guard formatDimensionsValid else {
             throw AirPlayPacketDecoder.Failure.invalidPacket
         }
-        let renderer = layer.sampleBufferRenderer
-        if renderer.status == .failed {
-            renderer.flush(removingDisplayedImage: true)
+        if sink.status == .failed || sink.requiresFlushToResumeDecoding {
+            sink.flushMedia(removingDisplayedImage: sink.status == .failed)
             needsKeyframe = true
         }
-        guard renderer.isReadyForMoreMediaData else {
+        guard sink.isReadyForMoreMediaData else {
             // A dropped reference frame invalidates the rest of its GOP.
             needsKeyframe = true
             return false
         }
         guard !needsKeyframe || packet.isKeyframe else { return false }
-        // AirPlay samples carry no PTS and display on arrival; the sync flag
-        // is deliberately left unset (keyframe gating happens above).
+        let pts = nextPresentationTimeStamp()
         guard let sample = try? EncodedVideoSample.make(
-            payload: packet.sample,
+            payload: avccBuffer,
             format: format,
-            timing: CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid),
-            attachments: EncodedVideoSample.Attachments(displayImmediately: true, notSync: false)
+            timing: CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: pts,
+                decodeTimeStamp: .invalid
+            ),
+            attachments: .displayImmediately(isSync: packet.isKeyframe)
         ) else { return false }
         needsKeyframe = false
-        renderer.enqueue(sample)
+        sink.enqueue(sample)
         return true
     }
 
     func reset() {
         sps.removeAll()
         pps.removeAll()
+        avccBuffer.removeAll(keepingCapacity: false)
         format = nil
         formatDimensionsValid = false
         needsKeyframe = true
-        layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        lastPTS = .invalid
+        sink.flushMedia(removingDisplayedImage: true)
+    }
+
+    private func nextPresentationTimeStamp() -> CMTime {
+        let minimumStep = CMTime(value: 1, timescale: 1_000_000_000)
+        var pts = clock()
+        if !pts.isValid || !pts.isNumeric || CMTimeCompare(pts, .zero) <= 0 {
+            pts = lastPTS.isValid ? CMTimeAdd(lastPTS, minimumStep) : minimumStep
+        } else if lastPTS.isValid, CMTimeCompare(pts, lastPTS) <= 0 {
+            pts = CMTimeAdd(lastPTS, minimumStep)
+        }
+        lastPTS = pts
+        return pts
     }
 
     private func makeFormat() -> CMVideoFormatDescription? {

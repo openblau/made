@@ -1,12 +1,31 @@
 import Foundation
+import Synchronization
+
+private struct CoalescedPortWatchEntry: Sendable {
+    let owner: UUID
+    var target: String
+    var lastList: DronePortList
+    var lastRoot: DroneWorkerService.PortRoot?
+    var lastProcessTree: Set<DroneProcessIdentityKey>?
+    var skippedSweeps = 0
+}
+
+private struct WorkerPortSweepState {
+    var watches: [DroneWorkerService.PortWatch: CoalescedPortWatchEntry] = [:]
+    var scheduler = DronePortSweepScheduler()
+    var sweepTask: Task<Void, Never>?
+    var generation: UInt64 = 0
+}
+
+private let workerPortSweepRegistry = Mutex<[ObjectIdentifier: WorkerPortSweepState]>([:])
 
 extension DroneWorkerService {
-    struct PortWatch: Hashable {
+    struct PortWatch: Hashable, Sendable {
         let session: DroneSessionID
         let connection: DroneConnectionID
     }
 
-    struct PortRoot: Equatable {
+    struct PortRoot: Equatable, Sendable {
         let identity: DronePortDiscovery.ProcessIdentity
         let target: String
     }
@@ -66,8 +85,15 @@ extension DroneWorkerService {
         try require(.terminal, controllerID: owner)
         let list = portList(matches)
         if negotiatedCapabilities[connection]?.contains(DroneProtocol.eventsCapability) == true {
-            let target = (try? await ownedPortRoot(id, controller: owner))?.target ?? ("term:" + id.rawValue.uuidString.lowercased())
-            watchPorts(session: id, connection: connection, owner: owner, target: target, initial: list)
+            let root = try? await ownedPortRoot(id, controller: owner)
+            let target = root?.target ?? ("term:" + id.rawValue.uuidString.lowercased())
+            let initialTree: Set<DroneProcessIdentityKey>?
+            if let root {
+                initialTree = await DroneProcessWorkerPool.io.runAsync { DroneChildProcessTree.snapshot(root: root.identity) }
+            } else {
+                initialTree = nil
+            }
+            watchPorts(session: id, connection: connection, owner: owner, target: target, root: root, initialTree: initialTree, initial: list)
         }
         try await send(.init(kind: .portsResult, requestID: request.requestID, sessionID: id, body: .ports(list)), on: connection)
     }
@@ -76,6 +102,25 @@ extension DroneWorkerService {
         for key in Array(portWatches.keys) where connection == nil || key.connection == connection {
             portWatches.removeValue(forKey: key)?.cancel()
         }
+        let workerID = ObjectIdentifier(self)
+        let cancelledTask: Task<Void, Never>? = workerPortSweepRegistry.withLock { registry in
+            guard var state = registry[workerID] else { return nil }
+            if let connection {
+                for key in Array(state.watches.keys) where key.connection == connection {
+                    state.watches.removeValue(forKey: key)
+                }
+            } else {
+                state.watches.removeAll()
+            }
+            if state.watches.isEmpty {
+                let task = state.sweepTask
+                registry.removeValue(forKey: workerID)
+                return task
+            }
+            registry[workerID] = state
+            return nil
+        }
+        cancelledTask?.cancel()
     }
 
     func stopWatchingPorts(controller: UUID) {
@@ -83,57 +128,277 @@ extension DroneWorkerService {
         for key in Array(portWatches.keys) where connections.contains(key.connection) {
             portWatches.removeValue(forKey: key)?.cancel()
         }
+        let workerID = ObjectIdentifier(self)
+        let cancelledTask: Task<Void, Never>? = workerPortSweepRegistry.withLock { registry in
+            guard var state = registry[workerID] else { return nil }
+            for key in Array(state.watches.keys) where connections.contains(key.connection) || state.watches[key]?.owner == controller {
+                state.watches.removeValue(forKey: key)
+            }
+            if state.watches.isEmpty {
+                let task = state.sweepTask
+                registry.removeValue(forKey: workerID)
+                return task
+            }
+            registry[workerID] = state
+            return nil
+        }
+        cancelledTask?.cancel()
     }
 
-    private func watchPorts(session: DroneSessionID, connection: DroneConnectionID, owner: UUID, target: String, initial: DronePortList) {
+    private func watchPorts(
+        session: DroneSessionID,
+        connection: DroneConnectionID,
+        owner: UUID,
+        target: String,
+        root: PortRoot?,
+        initialTree: Set<DroneProcessIdentityKey>?,
+        initial: DronePortList
+    ) {
         let key = PortWatch(session: session, connection: connection)
-        guard portWatches[key] == nil, portWatches.count < 64,
-              portWatches.keys.count(where: { pairings[$0.connection] == owner }) < 16 else { return }
-        portWatches[key] = Task { [weak self] in
-            var last = initial
-            var lastTarget = target
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .milliseconds(250))
-                    guard let self, let result = try await self.samplePorts(key, owner: owner, previous: last, lastTarget: lastTarget) else { break }
-                    last = result.list
-                    lastTarget = result.target
-                } catch { break }
+        let workerID = ObjectIdentifier(self)
+        let ownerConnections = Set(pairings.filter { $0.value == owner }.map(\.key))
+        let startGeneration: UInt64? = workerPortSweepRegistry.withLock { registry in
+            var state = registry[workerID] ?? WorkerPortSweepState()
+            guard state.watches[key] == nil, state.watches.count < 64 else { return nil }
+            let ownerCount = state.watches.keys.count(where: { ownerConnections.contains($0.connection) })
+            guard ownerCount < 16 else { return nil }
+            state.watches[key] = CoalescedPortWatchEntry(
+                owner: owner,
+                target: target,
+                lastList: initial,
+                lastRoot: root,
+                lastProcessTree: initialTree,
+                skippedSweeps: 0
+            )
+            state.scheduler.markActivity()
+            let needsLoop = state.sweepTask == nil
+            if needsLoop {
+                state.generation &+= 1
             }
-            if !Task.isCancelled { await self?.finishWatchingPorts(key) }
+            registry[workerID] = state
+            return needsLoop ? state.generation : nil
+        }
+        guard let generation = startGeneration else { return }
+        let task = Task { [weak self] in
+            defer {
+                if self == nil {
+                    let orphaned = workerPortSweepRegistry.withLock { registry -> Task<Void, Never>? in
+                        guard registry[workerID]?.generation == generation else { return nil }
+                        return registry.removeValue(forKey: workerID)?.sweepTask
+                    }
+                    orphaned?.cancel()
+                }
+            }
+            while !Task.isCancelled {
+                guard let interval = await self?.nextPortSweepInterval(generation: generation) else { break }
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    break
+                }
+                guard let self else { break }
+                let keepRunning = await self.runCoalescedPortSweep(generation: generation)
+                if !keepRunning { break }
+            }
+            await self?.finishPortSweepLoop(generation: generation)
+        }
+        let shouldCancelImmediate = workerPortSweepRegistry.withLock { registry -> Bool in
+            guard var state = registry[workerID], state.generation == generation, !state.watches.isEmpty else {
+                return true
+            }
+            state.sweepTask = task
+            registry[workerID] = state
+            return false
+        }
+        if shouldCancelImmediate { task.cancel() }
+    }
+
+    private func nextPortSweepInterval(generation: UInt64) -> Duration? {
+        guard !stopping else { return nil }
+        let workerID = ObjectIdentifier(self)
+        return workerPortSweepRegistry.withLock { registry in
+            guard let state = registry[workerID], state.generation == generation, !state.watches.isEmpty else {
+                return nil
+            }
+            return state.scheduler.currentInterval
         }
     }
 
-    private func finishWatchingPorts(_ key: PortWatch) { portWatches.removeValue(forKey: key) }
+    private func finishPortSweepLoop(generation: UInt64) {
+        let workerID = ObjectIdentifier(self)
+        workerPortSweepRegistry.withLock { registry in
+            guard var state = registry[workerID], state.generation == generation else { return }
+            state.sweepTask = nil
+            if state.watches.isEmpty {
+                registry.removeValue(forKey: workerID)
+            } else {
+                registry[workerID] = state
+            }
+        }
+    }
 
-    private func samplePorts(
-        _ key: PortWatch, owner: UUID, previous: DronePortList, lastTarget: String
-    ) async throws -> (list: DronePortList, target: String)? {
-        guard pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else { return nil }
-        try require(.terminal, controllerID: owner)
+    private func runCoalescedPortSweep(generation: UInt64) async -> Bool {
+        guard !stopping else {
+            stopWatchingPorts()
+            return false
+        }
+        let workerID = ObjectIdentifier(self)
+        let snapshot: [(key: PortWatch, entry: CoalescedPortWatchEntry)] = workerPortSweepRegistry.withLock { registry in
+            guard let state = registry[workerID], state.generation == generation else { return [] }
+            return state.watches.map { ($0.key, $0.value) }
+        }
+        guard !snapshot.isEmpty else { return false }
+
+        var anyActivity = false
+        for (key, existing) in snapshot {
+            if Task.isCancelled || stopping { return false }
+            let stillPresent = workerPortSweepRegistry.withLock { $0[workerID]?.watches[key] != nil }
+            guard stillPresent else { continue }
+
+            let outcome = await sweepSingleWatch(key, existing: existing, workerID: workerID)
+            switch outcome {
+            case .removed(let hadActivity):
+                if hadActivity { anyActivity = true }
+                workerPortSweepRegistry.withLock { registry in
+                    _ = registry[workerID]?.watches.removeValue(forKey: key)
+                }
+            case .updated(let updatedEntry, let hadActivity):
+                if hadActivity { anyActivity = true }
+                workerPortSweepRegistry.withLock { registry in
+                    guard registry[workerID]?.watches[key] != nil else { return }
+                    registry[workerID]?.watches[key] = updatedEntry
+                }
+            case .deferred:
+                break
+            }
+        }
+
+        return workerPortSweepRegistry.withLock { registry in
+            guard var state = registry[workerID], state.generation == generation else { return false }
+            if state.watches.isEmpty {
+                registry.removeValue(forKey: workerID)
+                return false
+            }
+            state.scheduler.recordSweep(hadActivity: anyActivity)
+            registry[workerID] = state
+            return true
+        }
+    }
+
+    private enum SweepOutcome {
+        case updated(CoalescedPortWatchEntry, hadActivity: Bool)
+        case removed(hadActivity: Bool)
+        case deferred
+    }
+
+    private func sweepSingleWatch(
+        _ key: PortWatch,
+        existing: CoalescedPortWatchEntry,
+        workerID: ObjectIdentifier
+    ) async -> SweepOutcome {
+        let owner = existing.owner
+        guard pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else {
+            return .removed(hadActivity: false)
+        }
+        do {
+            try require(.terminal, controllerID: owner)
+        } catch {
+            return .removed(hadActivity: false)
+        }
+        if drainingForStop || machineGate.isDrainRequested || machineGate.status == .draining {
+            return .deferred
+        }
+
+        let root: PortRoot?
+        do {
+            root = try await ownedPortRoot(key.session, controller: owner)
+        } catch DroneTerminalError.invalidSession {
+            if !existing.lastList.listeners.isEmpty, let payload = try? DroneJSON.from(DronePortList([])) {
+                await eventBus.publish("ports_changed", target: existing.target, owner: owner, payload: payload)
+            }
+            return .removed(hadActivity: true)
+        } catch {
+            return .removed(hadActivity: false)
+        }
+
+        guard let root else {
+            if !existing.lastList.listeners.isEmpty, let payload = try? DroneJSON.from(DronePortList([])) {
+                await eventBus.publish("ports_changed", target: existing.target, owner: owner, payload: payload)
+            }
+            return .removed(hadActivity: true)
+        }
+
+        let currentTree = await DroneProcessWorkerPool.io.runAsync {
+            DroneChildProcessTree.snapshot(root: root.identity)
+        }
+        guard !Task.isCancelled, !stopping, pairings[key.connection] == owner, !revokedControllers.contains(owner) else {
+            return .removed(hadActivity: false)
+        }
+        guard let currentTree else {
+            if !existing.lastList.listeners.isEmpty, let payload = try? DroneJSON.from(DronePortList([])) {
+                await eventBus.publish("ports_changed", target: root.target, owner: owner, payload: payload)
+            }
+            return .removed(hadActivity: true)
+        }
+
+        let scheduler = workerPortSweepRegistry.withLock { $0[workerID]?.scheduler ?? DronePortSweepScheduler() }
+        let rootChanged = existing.lastRoot != root
+        let needsFDScan = rootChanged || scheduler.shouldRunFullFDScan(
+            previousTree: existing.lastProcessTree,
+            currentTree: currentTree,
+            skippedSweeps: existing.skippedSweeps
+        )
+
+        var updated = existing
+        updated.target = root.target
+
+        if !needsFDScan {
+            updated.skippedSweeps += 1
+            return .updated(updated, hadActivity: false)
+        }
+
         let rows: [DronePortDiscovery.Listener]
         do {
             rows = try await discoveredPorts(session: key.session, owner: owner)
         } catch DroneTerminalError.invalidSession {
-            if !previous.listeners.isEmpty {
-                await eventBus.publish("ports_changed", target: lastTarget, owner: owner, payload: try .from(DronePortList([])))
+            if !existing.lastList.listeners.isEmpty, let payload = try? DroneJSON.from(DronePortList([])) {
+                await eventBus.publish("ports_changed", target: root.target, owner: owner, payload: payload)
             }
-            return nil
+            return .removed(hadActivity: true)
+        } catch DroneMachineGateError.draining {
+            return .deferred
+        } catch {
+            return .removed(hadActivity: false)
         }
-        try Task.checkCancellation()
-        guard pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else { return nil }
-        try require(.terminal, controllerID: owner)
+
+        guard !Task.isCancelled, pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else {
+            return .removed(hadActivity: false)
+        }
+        do {
+            try require(.terminal, controllerID: owner)
+        } catch {
+            return .removed(hadActivity: false)
+        }
+        guard let verifiedRoot = try? await ownedPortRoot(key.session, controller: owner) else {
+            if !existing.lastList.listeners.isEmpty, let payload = try? DroneJSON.from(DronePortList([])) {
+                await eventBus.publish("ports_changed", target: root.target, owner: owner, payload: payload)
+            }
+            return .removed(hadActivity: true)
+        }
+
         let list = portList(rows)
-        guard let root = try await ownedPortRoot(key.session, controller: owner) else {
-            if !previous.listeners.isEmpty {
-                await eventBus.publish("ports_changed", target: lastTarget, owner: owner, payload: try .from(DronePortList([])))
-            }
-            return nil
+        let listChanged = list != existing.lastList
+        let treeChanged = existing.lastProcessTree != currentTree || rootChanged
+        if listChanged, let payload = try? DroneJSON.from(list) {
+            await eventBus.publish("ports_changed", target: verifiedRoot.target, owner: owner, payload: payload)
         }
-        if list != previous {
-            await eventBus.publish("ports_changed", target: root.target, owner: owner, payload: try .from(list))
-        }
-        return (list, root.target)
+
+        updated.target = verifiedRoot.target
+        updated.lastRoot = verifiedRoot
+        updated.lastProcessTree = currentTree
+        updated.lastList = list
+        updated.skippedSweeps = 0
+        return .updated(updated, hadActivity: listChanged || treeChanged)
     }
 
     private func portList(_ listeners: [DronePortDiscovery.Listener]) -> DronePortList {

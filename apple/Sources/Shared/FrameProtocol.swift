@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// Pure, socket-free value layer for the HEVC mirroring link.
@@ -180,22 +181,186 @@ public enum FrameProtocol {
         // treated as a legacy raw JPEG by ``decode(_:)``.
     }
 
-    private final class CoderPool: @unchecked Sendable {
-        static let shared = CoderPool()
-        private let lock = NSLock()
-        private let encoder = JSONEncoder()
-        private let decoder = JSONDecoder()
+    /// Magic prefix identifying an LZFSE-compressed JSON payload
+    /// (`0x02` + 4B little-endian uncompressed byte count + LZFSE stream).
+    /// Uncompressed raw JSON always starts with `{` (`0x7B`), so older peers
+    /// and raw JSON test fixtures remain 100% backward compatible.
+    static let lzfseMagic: UInt8 = 0x02
+    static let lzfseCompressionThreshold = 1_024
 
-        func encode<T: Encodable>(_ value: T) throws -> Data {
-            try lock.withLock { try encoder.encode(value) }
+    private final class ScratchBuffer {
+        let pointer: UnsafeMutableRawPointer
+
+        init(byteCount: Int) {
+            pointer = UnsafeMutableRawPointer.allocate(byteCount: max(1, byteCount), alignment: 16)
         }
 
-        func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-            try lock.withLock { try decoder.decode(type, from: data) }
+        deinit {
+            pointer.deallocate()
+        }
+    }
+
+    private final class FrameProtocolCodecPool: @unchecked Sendable {
+        static let shared = FrameProtocolCodecPool()
+        private static let maxPooled = 4
+        private static let headerBytes = 5
+
+        private let lock = NSLock()
+        private var encoders: [JSONEncoder] = []
+        private var decoders: [JSONDecoder] = []
+        private var encodeScratch: [ScratchBuffer] = []
+        private var decodeScratch: [ScratchBuffer] = []
+
+        func encodeJSON<T: Encodable>(_ value: T) -> Data? {
+            let encoder: JSONEncoder
+            lock.lock()
+            encoder = encoders.popLast() ?? JSONEncoder()
+            lock.unlock()
+            defer {
+                lock.lock()
+                if encoders.count < Self.maxPooled { encoders.append(encoder) }
+                lock.unlock()
+            }
+            return try? encoder.encode(value)
+        }
+
+        func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+            let decoder: JSONDecoder
+            lock.lock()
+            decoder = decoders.popLast() ?? JSONDecoder()
+            lock.unlock()
+            defer {
+                lock.lock()
+                if decoders.count < Self.maxPooled { decoders.append(decoder) }
+                lock.unlock()
+            }
+            return try? decoder.decode(type, from: data)
+        }
+
+        func encodeJSONCompressed<T: Encodable>(_ value: T, limit: Int) -> Data? {
+            guard let raw = encodeJSON(value), raw.count <= limit else { return nil }
+            if raw.count > FrameProtocol.lzfseCompressionThreshold,
+               let compressed = compressLZFSE(raw) {
+                return compressed
+            }
+            return raw
+        }
+
+        func decodeJSONMaybeCompressed<T: Decodable>(_ type: T.Type, from data: Data, limit: Int) -> T? {
+            guard !data.isEmpty, data.count <= limit else { return nil }
+            let jsonData: Data
+            if data[data.startIndex] == FrameProtocol.lzfseMagic {
+                guard let decompressed = decompressLZFSE(data, limit: limit) else { return nil }
+                jsonData = decompressed
+            } else {
+                jsonData = data
+            }
+            return decodeJSON(type, from: jsonData)
+        }
+
+        func compressLZFSE(_ raw: Data) -> Data? {
+            let rawCount = raw.count
+            guard rawCount > 0, rawCount <= Int(UInt32.max) else { return nil }
+
+            let scratch: ScratchBuffer
+            lock.lock()
+            scratch = encodeScratch.popLast()
+                ?? ScratchBuffer(byteCount: compression_encode_scratch_buffer_size(COMPRESSION_LZFSE))
+            lock.unlock()
+            defer {
+                lock.lock()
+                if encodeScratch.count < Self.maxPooled { encodeScratch.append(scratch) }
+                lock.unlock()
+            }
+
+            var out = Data(count: Self.headerBytes + rawCount)
+            out[0] = FrameProtocol.lzfseMagic
+            var len = UInt32(rawCount).littleEndian
+            withUnsafeBytes(of: &len) { lenBytes in
+                out.replaceSubrange(1..<Self.headerBytes, with: lenBytes)
+            }
+
+            let written: Int = out.withUnsafeMutableBytes { dstBuf in
+                raw.withUnsafeBytes { srcBuf in
+                    guard let dstBase = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let srcBase = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                        return 0
+                    }
+                    return compression_encode_buffer(
+                        dstBase.advanced(by: Self.headerBytes), rawCount,
+                        srcBase, rawCount,
+                        scratch.pointer,
+                        COMPRESSION_LZFSE
+                    )
+                }
+            }
+            guard written > 0, written + Self.headerBytes < rawCount else { return nil }
+            out.count = Self.headerBytes + written
+            return out
+        }
+
+        func decompressLZFSE(_ data: Data, limit: Int) -> Data? {
+            guard data.count > Self.headerBytes,
+                  data[data.startIndex] == FrameProtocol.lzfseMagic else { return nil }
+            let expectedSize: Int = data.withUnsafeBytes { buf in
+                guard buf.count >= Self.headerBytes else { return 0 }
+                var value: UInt32 = 0
+                withUnsafeMutableBytes(of: &value) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: buf[1..<Self.headerBytes]))
+                }
+                return Int(UInt32(littleEndian: value))
+            }
+            // Enforce decompression ceiling strictly BEFORE allocating output.
+            guard expectedSize > 0, expectedSize <= limit else { return nil }
+
+            let scratch: ScratchBuffer
+            lock.lock()
+            scratch = decodeScratch.popLast()
+                ?? ScratchBuffer(byteCount: compression_decode_scratch_buffer_size(COMPRESSION_LZFSE))
+            lock.unlock()
+            defer {
+                lock.lock()
+                if decodeScratch.count < Self.maxPooled { decodeScratch.append(scratch) }
+                lock.unlock()
+            }
+
+            // Allocate one guard byte beyond `expectedSize` so a decompression
+            // bomb that lies about its header size returns `expectedSize + 1`
+            // and is rejected cleanly without over-allocating.
+            var out = Data(count: expectedSize + 1)
+            let written: Int = out.withUnsafeMutableBytes { dstBuf in
+                data.withUnsafeBytes { srcBuf in
+                    guard let dstBase = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let srcBase = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                        return 0
+                    }
+                    return compression_decode_buffer(
+                        dstBase, expectedSize + 1,
+                        srcBase.advanced(by: Self.headerBytes), data.count - Self.headerBytes,
+                        scratch.pointer,
+                        COMPRESSION_LZFSE
+                    )
+                }
+            }
+            guard written == expectedSize else { return nil }
+            out.count = expectedSize
+            return out
         }
     }
 
     // MARK: - Packet encode / decode
+
+    /// Encodes only the 6-byte inline header for a `.sample` packet so
+    /// scatter-gather senders can encrypt `[header, sample.data]` without
+    /// copying the HEVC access unit into an intermediate buffer.
+    static func encodeSampleHeader(_ sample: VideoSample) -> Data {
+        guard sample.data.count <= maxSampleBytes else { return Data() }
+        var header = Data(capacity: 6)
+        header.append(Kind.sample.rawValue)
+        header.append(sample.isKeyFrame ? 0x1 : 0x0)
+        appendUInt32(sample.frameID, to: &header)
+        return header
+    }
 
     /// Serialises a packet to a single tagged `Data` blob (no length prefix).
     public static func encode(_ packet: Packet) -> Data {
@@ -244,8 +409,10 @@ public enum FrameProtocol {
             return Data([Kind.capability.rawValue, capability.supports444 ? 0x1 : 0x0])
         case .annotation(let seq, let message):
             guard validAnnotation(message),
-                  let encoded = try? CoderPool.shared.encode(message),
-                  encoded.count <= maxAnnotationBytes else { return Data() }
+                  let encoded = FrameProtocolCodecPool.shared.encodeJSONCompressed(
+                      message,
+                      limit: maxAnnotationBytes
+                  ) else { return Data() }
             var payload = Data(capacity: 5 + encoded.count)
             payload.append(Kind.annotation.rawValue)
             appendUInt32(seq, to: &payload)
@@ -269,8 +436,10 @@ public enum FrameProtocol {
             appendUInt64(nonce, to: &payload)
             return payload
         case .dashboard(let envelope):
-            guard let encoded = try? CoderPool.shared.encode(envelope),
-                  encoded.count <= maxDashboardBytes else { return Data() }
+            guard let encoded = FrameProtocolCodecPool.shared.encodeJSONCompressed(
+                envelope,
+                limit: maxDashboardBytes
+            ) else { return Data() }
             var payload = Data(capacity: 1 + encoded.count)
             payload.append(Kind.dashboard.rawValue)
             payload.append(encoded)
@@ -365,9 +534,10 @@ public enum FrameProtocol {
         case .annotation:
             guard (6...(maxAnnotationBytes + 5)).contains(payload.count) else { return nil }
             let seq = readUInt32(from: payload, offset: 1)
-            guard let message = try? CoderPool.shared.decode(
+            guard let message = FrameProtocolCodecPool.shared.decodeJSONMaybeCompressed(
                 AnnotationMessage.self,
-                from: zeroCopySlice(payload, 5, payload.count)
+                from: zeroCopySlice(payload, 5, payload.count),
+                limit: maxAnnotationBytes
             ), validAnnotation(message) else { return nil }
             return .annotation(seq: seq, message: message)
         case .annotationAck:
@@ -382,9 +552,10 @@ public enum FrameProtocol {
             return payload.count == 9 ? .pong(readUInt64(from: payload, offset: 1)) : nil
         case .dashboard:
             guard (2...(maxDashboardBytes + 1)).contains(payload.count),
-                  let envelope = try? CoderPool.shared.decode(
-                    DashboardSnapshotEnvelope.self,
-                    from: zeroCopySlice(payload, 1, payload.count)
+                  let envelope = FrameProtocolCodecPool.shared.decodeJSONMaybeCompressed(
+                      DashboardSnapshotEnvelope.self,
+                      from: zeroCopySlice(payload, 1, payload.count),
+                      limit: maxDashboardBytes
                   ) else { return nil }
             return .dashboard(envelope)
         case .kneeboardState:
@@ -518,7 +689,9 @@ struct LatestWorkCoalescer<Element> {
 
 /// Bounded, stale-frame-aware queue used independently by every FrameLink
 /// client. Configuration and keyframes displace obsolete delta frames so a
-/// lagging client can recover; delta saturation always keeps the newest frame.
+/// lagging client can recover; control packets jump ahead of queued video
+/// deltas so ink and commands are never HoL-blocked; in GOP-coherent mode any
+/// delta drop suppresses subsequent unreferenceable P-frames until the next IDR.
 struct FrameSendQueue {
     enum Kind: Equatable {
         case configuration
@@ -533,34 +706,74 @@ struct FrameSendQueue {
 
     struct Item: Equatable {
         let payload: Data
+        let headerPrefix: Data
         let kind: Kind
         let enqueuedAt: TimeInterval
+
+        var byteCount: Int { headerPrefix.count + payload.count }
+
+        init(
+            payload: Data,
+            headerPrefix: Data = Data(),
+            kind: Kind,
+            enqueuedAt: TimeInterval
+        ) {
+            self.payload = payload
+            self.headerPrefix = headerPrefix
+            self.kind = kind
+            self.enqueuedAt = enqueuedAt
+        }
     }
 
     let maximumFrames: Int
     let maximumBytes: Int
     let maximumItems: Int
+    let enforceGOPCoherence: Bool
     private(set) var items: [Item] = []
     private(set) var queuedBytes = 0
     private(set) var queuedFrames = 0
     private(set) var droppedFrames = 0
+    private(set) var droppingUntilKeyFrame = false
+    private var hasSeenKeyFrame = false
+    private var pendingKeyframeRequest = false
+    private var controlCount = 0
+
+    private var isGOPCoherent: Bool {
+        enforceGOPCoherence || hasSeenKeyFrame
+    }
 
     init(
         maximumFrames: Int = 4,
         maximumBytes: Int = 40 * 1_024 * 1_024,
-        maximumItems: Int = 64
+        maximumItems: Int = 64,
+        enforceGOPCoherence: Bool = false
     ) {
         self.maximumFrames = max(1, maximumFrames)
         self.maximumBytes = max(1, maximumBytes)
         self.maximumItems = max(1, maximumItems)
+        self.enforceGOPCoherence = enforceGOPCoherence
         items.reserveCapacity(min(self.maximumItems, 16))
+    }
+
+    /// Consumes the latched signal that delta eviction broke the current GOP
+    /// and the encoder should emit an immediate IDR keyframe.
+    mutating func takeKeyframeRequest() -> Bool {
+        let requested = pendingKeyframeRequest
+        pendingKeyframeRequest = false
+        return requested
     }
 
     /// Returns false only when a non-droppable packet cannot fit. Callers
     /// disconnect that persistently unhealthy client instead of growing memory.
     @discardableResult
-    mutating func enqueue(_ payload: Data, kind: Kind, now: TimeInterval) -> Bool {
-        guard !payload.isEmpty, payload.count <= maximumBytes else {
+    mutating func enqueue(
+        _ payload: Data,
+        headerPrefix: Data = Data(),
+        kind: Kind,
+        now: TimeInterval
+    ) -> Bool {
+        let totalBytes = headerPrefix.count + payload.count
+        guard totalBytes > 0, totalBytes <= maximumBytes else {
             if kind.isFrame { droppedFrames += 1 }
             return kind == .deltaFrame
         }
@@ -569,32 +782,83 @@ struct FrameSendQueue {
         case .configuration:
             removeAll(where: { $0.kind == .configuration })
         case .keyFrame:
+            hasSeenKeyFrame = true
+            droppingUntilKeyFrame = false
+            pendingKeyframeRequest = false
             removeAll(where: { $0.kind == .deltaFrame || $0.kind == .keyFrame })
-        case .deltaFrame, .control:
+        case .deltaFrame:
+            if droppingUntilKeyFrame {
+                droppedFrames += 1
+                return true
+            }
+            // In GOP-coherent mode, tail-drop incoming deltas on saturation so
+            // any already-queued GOP prefix stays intact, suppress the rest of
+            // the broken GOP, and immediately request an IDR keyframe.
+            if isGOPCoherent && wouldExceedBudget(adding: totalBytes, kind: kind) {
+                droppedFrames += 1
+                enterBrokenGOP()
+                return true
+            }
+        case .control:
             break
         }
 
-        while wouldExceedBudget(adding: payload.count, kind: kind),
+        while wouldExceedBudget(adding: totalBytes, kind: kind),
               removeOldestDelta() {}
 
-        guard !wouldExceedBudget(adding: payload.count, kind: kind) else {
-            if kind.isFrame { droppedFrames += 1 }
+        guard !wouldExceedBudget(adding: totalBytes, kind: kind) else {
+            if kind.isFrame {
+                droppedFrames += 1
+                if kind == .deltaFrame && isGOPCoherent {
+                    enterBrokenGOP()
+                }
+            }
             // Dropping a fresh delta is expected under pressure. Configuration,
             // keyframes, and control messages are recovery-critical.
             return kind == .deltaFrame
         }
 
-        items.append(Item(payload: payload, kind: kind, enqueuedAt: now))
-        queuedBytes += payload.count
+        items.append(Item(payload: payload, headerPrefix: headerPrefix, kind: kind, enqueuedAt: now))
+        queuedBytes += totalBytes
         if kind.isFrame { queuedFrames += 1 }
+        if kind == .control { controlCount += 1 }
         return true
     }
 
+    /// Dequeues the oldest control packet ahead of any queued video frames,
+    /// preserving FIFO ordering among control packets.
+    mutating func dequeueControl() -> Item? {
+        guard controlCount > 0,
+              let index = items.firstIndex(where: { $0.kind == .control }) else {
+            return nil
+        }
+        return removeItem(at: index)
+    }
+
+    /// Dequeues the next packet to transmit, prioritizing queued control
+    /// packets ahead of video frames while preserving FIFO order within each
+    /// class (`configuration` -> `keyFrame` -> `deltaFrame`).
     mutating func dequeue() -> Item? {
         guard !items.isEmpty else { return nil }
-        let item = items.removeFirst()
-        queuedBytes -= item.payload.count
+        if controlCount > 0,
+           let index = items.firstIndex(where: { $0.kind == .control }) {
+            return removeItem(at: index)
+        }
+        return removeItem(at: 0)
+    }
+
+    private mutating func enterBrokenGOP() {
+        if !droppingUntilKeyFrame {
+            droppingUntilKeyFrame = true
+            pendingKeyframeRequest = true
+        }
+    }
+
+    private mutating func removeItem(at index: Int) -> Item {
+        let item = items.remove(at: index)
+        queuedBytes -= item.byteCount
         if item.kind.isFrame { queuedFrames -= 1 }
+        if item.kind == .control { controlCount -= 1 }
         return item
     }
 
@@ -608,8 +872,15 @@ struct FrameSendQueue {
         guard let index = items.firstIndex(where: { $0.kind == .deltaFrame }) else {
             return false
         }
+        if isGOPCoherent {
+            // Evicting an older delta breaks every subsequent queued P-frame in
+            // the same GOP; purge all queued deltas and request an immediate IDR.
+            removeAll(where: { $0.kind == .deltaFrame })
+            enterBrokenGOP()
+            return true
+        }
         let removed = items.remove(at: index)
-        queuedBytes -= removed.payload.count
+        queuedBytes -= removed.byteCount
         queuedFrames -= 1
         droppedFrames += 1
         return true
@@ -621,10 +892,13 @@ struct FrameSendQueue {
         for readIndex in 0..<items.count {
             let item = items[readIndex]
             if shouldRemove(item) {
-                queuedBytes -= item.payload.count
+                queuedBytes -= item.byteCount
                 if item.kind.isFrame {
                     queuedFrames -= 1
                     droppedFrames += 1
+                }
+                if item.kind == .control {
+                    controlCount -= 1
                 }
             } else {
                 if writeIndex != readIndex {

@@ -113,6 +113,95 @@ struct CopilotStoreTests {
         #expect(!offline.isConnected)
         #expect(offline.state.prompts == nil)
     }
+
+    @Test("Incremental state deltas apply cleanly and per-section inspector patches preserve unchanged lists (#556)")
+    func deltaStateAndPerSectionInspector() {
+        let (store, link, _) = makeStore()
+        let logID = UUID()
+        let first = CopilotSync.Workspace(id: UUID(), name: "one", hasRepository: true)
+        let second = CopilotSync.Workspace(id: UUID(), name: "two", badgeCount: 0, hasRepository: true)
+        let initial = CopilotSync.State(
+            workspaces: [first, second],
+            sidebar: [.workspace(first.id), .workspace(second.id)],
+            cockpitWorkspaceID: first.id,
+            revision: 1,
+            stateLogID: logID
+        )
+        link.onCopilotState?(initial)
+        #expect(store.state.workspaces == [first, second])
+
+        let updatedSecond = CopilotSync.Workspace(id: second.id, name: "two", badgeCount: 4, hasRepository: true)
+        let target = CopilotSync.State(
+            workspaces: [first, updatedSecond],
+            sidebar: initial.sidebar,
+            cockpitWorkspaceID: first.id,
+            revision: 2,
+            stateLogID: logID
+        )
+        let delta = CopilotSync.State.makeDelta(
+            from: initial,
+            to: target,
+            baseRevision: 1,
+            nextRevision: 2,
+            stateLogID: logID
+        )
+        link.onCopilotState?(delta)
+        #expect(store.state.workspaces == [first, updatedSecond])
+        #expect(store.state.revision == 2)
+
+        // Per-section inspector patch updates only tasks (formatting raw createdAt locally)
+        // while keeping actions intact.
+        store.selectWorkspace(first.id)
+        let actionsListing = CopilotSync.Listing<CopilotSync.ActionRun>(rows: [
+            .init(id: 10, name: "CI", title: "build", branch: "main", status: "completed",
+                  conclusion: "success", duration: "2m", elapsed: "1m ago", url: "https://example.com/10", actor: "joe")
+        ], hasLoaded: true)
+        link.onCopilotInspector?(CopilotSync.Inspector(
+            workspaceID: first.id,
+            repositoryName: "made",
+            actions: actionsListing
+        ))
+        let createdEpoch = Date().addingTimeInterval(-3_600).timeIntervalSince1970
+        let tasksPatch = CopilotSync.Inspector(
+            workspaceID: first.id,
+            repositoryName: "made",
+            tasks: .init(rows: [
+                .init(number: 556, title: "Delta sync", url: "https://example.com/556",
+                      assignees: ["joe"], age: "", createdAt: createdEpoch)
+            ], hasLoaded: true),
+            sections: [.tasks]
+        )
+        link.onCopilotInspector?(tasksPatch)
+        #expect(store.currentInspector?.actions == actionsListing)
+        #expect(store.currentInspector?.tasks.rows.first?.number == 556)
+        #expect(store.currentInspector?.tasks.rows.first?.age.isEmpty == false)
+    }
+
+    @Test("CopilotLaunchPrewarmer gates link startup on protected data availability (#560)")
+    func launchPrewarmerRespectsProtectedData() {
+        @MainActor final class Flag { var value = false }
+        let center = NotificationCenter()
+        let unlocked = Flag()
+        var startCount = 0
+        let prewarmer = CopilotLaunchPrewarmer(
+            isProtectedDataAvailable: { unlocked.value },
+            notificationCenter: center,
+            startLink: { startCount += 1 }
+        )
+
+        prewarmer.startIfAllowed()
+        #expect(startCount == 0)
+        #expect(!prewarmer.didStart)
+
+        unlocked.value = true
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        #expect(startCount == 1)
+        #expect(prewarmer.didStart)
+
+        // Subsequent calls are idempotent.
+        prewarmer.startIfAllowed()
+        #expect(startCount == 1)
+    }
 }
 
 @Suite("Copilot pane geometry")

@@ -37,6 +37,16 @@ struct ContentView: View {
             .navigationTitle("Trigger")
         }
         .tint(.blue)
+        .onChange(of: sessionDelegate.isReachable) { _, isReachable in
+            if isReachable {
+                didPinch = false
+            }
+        }
+        .onChange(of: sessionDelegate.deliveryStatus) { _, status in
+            if status == "Ready" {
+                didPinch = false
+            }
+        }
     }
 
     private var gestureDisplay: some View {

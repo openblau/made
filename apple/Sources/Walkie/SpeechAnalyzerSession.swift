@@ -3,6 +3,41 @@ import Foundation
 import os
 import Speech
 
+/// Configures Walkie's recording `AVAudioSession` with `.mixWithOthers` so iOS
+/// avoids the ~800 ms media-interruption stall during `setActive(true)` when
+/// push-to-talk begins (#560).
+enum WalkieRecordingAudioSession {
+    #if canImport(AVFAudio) && os(iOS)
+    static let recordingCategory: AVAudioSession.Category = .playAndRecord
+    static let recordingMode: AVAudioSession.Mode = .spokenAudio
+    static let recordingOptions: AVAudioSession.CategoryOptions = [
+        .allowBluetoothHFP,
+        .defaultToSpeaker,
+        .mixWithOthers,
+    ]
+
+    static func configureForRecording(activate: Bool = true) {
+        WalkieAudioSessionQueue.runAsync {
+            let session = AVAudioSession.sharedInstance()
+            if session.category != recordingCategory
+                || session.mode != recordingMode
+                || !session.categoryOptions.contains(.mixWithOthers)
+                || !session.categoryOptions.contains(.allowBluetoothHFP)
+                || !session.categoryOptions.contains(.defaultToSpeaker) {
+                try? session.setCategory(
+                    recordingCategory,
+                    mode: recordingMode,
+                    options: recordingOptions
+                )
+            }
+            if activate {
+                try? session.setActive(true)
+            }
+        }
+    }
+    #endif
+}
+
 /// Accumulates finalized and volatile segments emitted by `SpeechTranscriber`
 /// into a single clean, space-normalized transcript for UI display and delivery.
 struct SpeechTranscriptAssembler: Sendable, Equatable {
@@ -218,6 +253,9 @@ actor SpeechAnalyzerSession {
 
     func start(naturalInputFormat: AVAudioFormat) async throws {
         guard !hasStarted else { return }
+        #if canImport(AVFAudio) && os(iOS)
+        WalkieRecordingAudioSession.configureForRecording(activate: false)
+        #endif
         let format = await SpeechAnalyzer.bestAvailableAudioFormat(
             compatibleWith: [transcriber],
             considering: naturalInputFormat

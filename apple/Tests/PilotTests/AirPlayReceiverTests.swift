@@ -168,6 +168,86 @@ final class AirPlayReceiverTests: XCTestCase {
         await assertFinishes(worker)
     }
 
+    func testZeroCopyVisitorMatchesArrayDecoderAcrossFragmentedReads() throws {
+        let payload = [UInt8](repeating: 0x5A, count: 128)
+        let bytes = message(1) + message(2, Array("4242".utf8)) + message(3, payload) + message(5)
+        var arrayDecoder = AirPlayPacketDecoder()
+        var visitorDecoder = AirPlayPacketDecoder()
+        var expected: [AirPlayPacket] = []
+        var visited: [AirPlayPacket] = []
+
+        var offset = 0
+        while offset < bytes.count {
+            let end = min(offset + 7, bytes.count)
+            let chunk = bytes.subdata(in: offset..<end)
+            expected += try arrayDecoder.append(chunk)
+            try chunk.withUnsafeBytes { raw in
+                _ = try visitorDecoder.append(raw) { kind, slice in
+                    visited.append(AirPlayPacket(kind: kind, payload: slice.isEmpty ? Data() : Data(slice)))
+                    return true
+                }
+            }
+            offset = end
+        }
+        try arrayDecoder.finish()
+        try visitorDecoder.finish()
+        XCTAssertEqual(visited, expected)
+    }
+
+    func testTerminateProcessIsNonBlockingAndEscalatesToSIGKILL() async throws {
+        // 1. Cooperating child exits via kernel event notification without waiting out gracePeriod.
+        let fast = Process()
+        let fastReadyPipe = Pipe()
+        fast.executableURL = URL(fileURLWithPath: "/bin/sh")
+        fast.arguments = ["-c", "printf R; exec sleep 30"]
+        fast.standardOutput = fastReadyPipe
+        fast.standardError = FileHandle.nullDevice
+        try fast.run()
+        try fastReadyPipe.fileHandleForWriting.close()
+        _ = try fastReadyPipe.fileHandleForReading.read(upToCount: 1)
+
+        let fastExited = expectation(description: "SIGTERM child notifies immediately")
+        let fastStart = ContinuousClock.now
+        AirPlayReceiverWorker.terminateProcess(fast, gracePeriod: .seconds(2)) {
+            fastExited.fulfill()
+        }
+        XCTAssertLessThan(fastStart.duration(to: .now), .milliseconds(50), "terminateProcess must not block caller")
+        await fulfillment(of: [fastExited], timeout: 1)
+        XCTAssertLessThan(fastStart.duration(to: .now), .seconds(1), "Event-driven exit must not wait out gracePeriod")
+
+        // 2. Child ignoring SIGTERM does not block caller and gets SIGKILLed after gracePeriod.
+        let stubborn = Process()
+        let stubbornReadyPipe = Pipe()
+        stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Print one byte AFTER installing the SIGTERM trap so SIGTERM is guaranteed to be ignored.
+        stubborn.arguments = ["-c", "trap '' TERM; printf R; while :; do sleep 1; done"]
+        stubborn.standardOutput = stubbornReadyPipe
+        stubborn.standardError = FileHandle.nullDevice
+        try stubborn.run()
+        try stubbornReadyPipe.fileHandleForWriting.close()
+        let readyByte = try stubbornReadyPipe.fileHandleForReading.read(upToCount: 1)
+        XCTAssertEqual(readyByte, Data("R".utf8))
+
+        let stubbornExited = expectation(description: "Stubborn child is SIGKILLed at deadline")
+        let stubbornStart = ContinuousClock.now
+        AirPlayReceiverWorker.terminateProcess(stubborn, gracePeriod: .milliseconds(150)) {
+            stubbornExited.fulfill()
+        }
+        XCTAssertLessThan(stubbornStart.duration(to: .now), .milliseconds(50), "terminateProcess must return immediately without usleep")
+        await fulfillment(of: [stubbornExited], timeout: 1.5)
+        XCTAssertGreaterThanOrEqual(
+            stubbornStart.duration(to: .now),
+            .milliseconds(120),
+            "Stubborn child ignoring SIGTERM should stay alive until SIGKILL deadline"
+        )
+
+        let reapDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while stubborn.isRunning, ContinuousClock.now < reapDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(stubborn.isRunning, "Stubborn child must be killed after bounded deadline")
+    }
+
     private func shell(_ script: String) -> AirPlayReceiverWorker {
         let worker = AirPlayReceiverWorker()
         worker.run(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script], consume: { _ in false })

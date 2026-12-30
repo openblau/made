@@ -128,6 +128,7 @@ struct AndroidStreamLiveCheck {
         var policy = AndroidStreamPolicy()
         let layer = AVSampleBufferDisplayLayer()
 
+        @MainActor
         func makeStream() -> AndroidScreenStream {
             AndroidScreenStream(
                 layer: layer,
@@ -167,7 +168,7 @@ struct AndroidStreamLiveCheck {
         guard armed else { throw CheckFailure(description: "recorder refused to arm") }
 
         print("stage 1: first stream")
-        var stream = makeStream()
+        var stream = await makeStream()
         start(stream, policy.firstAttempt)
         try motion(adbURL, serial, seconds: 6, height: height, width: width)
         let stage1 = stats.samples
@@ -177,7 +178,7 @@ struct AndroidStreamLiveCheck {
         guard await waitUntil(timeout: 5, { stats.exits.count == 1 }) else {
             throw CheckFailure(description: "stream did not report its exit after stop()")
         }
-        stream = makeStream()
+        stream = await makeStream()
         start(stream, policy.currentAttempt)
         try motion(adbURL, serial, seconds: 6, height: height, width: width)
         let stage2 = stats.samples - stage1
@@ -193,7 +194,7 @@ struct AndroidStreamLiveCheck {
         // genuine mid-flight failure branch, which respawns on proven settings.
         switch policy.nextDecision(runtime: stats.runtimes[1], diagnostics: "") {
         case .restart(let attempt):
-            stream = makeStream()
+            stream = await makeStream()
             start(stream, attempt)
         case .fail(let message):
             throw CheckFailure(description: "restart policy gave up: \(message)")

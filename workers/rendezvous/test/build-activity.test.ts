@@ -2,31 +2,72 @@ import { env } from "cloudflare:workers";
 import { reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { BuildActivityRoom, providerToken, pushPayload, validState, type BuildState } from "../src/build-activity";
+import {
+  BuildActivityRoom,
+  cachedProviderToken,
+  providerToken,
+  pushPayload,
+  validState,
+  type BuildState,
+} from "../src/build-activity";
 
 const runKey = "blau/made/123/2";
 const registration = { runKey, token: "ab".repeat(32), environment: "sandbox" as const };
 const running = (): BuildState => ({ status: "in_progress", startedAt: Date.now() / 1000 - 60, checkedAt: Date.now() / 1000 });
 
-async function signingEnvironment() {
+async function signingEnvironment(
+  environmentOverride: "production" | "development" | "test" = "production",
+) {
   const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
   const bytes = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer);
   return {
     publicKey: pair.publicKey,
-    environment: { ...env, APNS_KEY_ID: "TESTKEY", APNS_TEAM_ID: "TESTTEAM", APNS_PRIVATE_KEY: btoa(String.fromCharCode(...bytes)) },
+    environment: {
+      ...env,
+      ENVIRONMENT: environmentOverride,
+      APNS_KEY_ID: "TESTKEY",
+      APNS_TEAM_ID: "TESTTEAM",
+      APNS_PRIVATE_KEY: btoa(String.fromCharCode(...bytes)),
+    },
   };
 }
 
-function request(operation: string, body: unknown, capability = "cd".repeat(32)) {
-  return new Request(`https://rendezvous.test/live-activities/${operation}`, {
-    method: "POST", headers: { authorization: `Bearer ${capability}`, "content-type": "application/json", "CF-Connecting-IP": "203.0.113.12" },
+function request(
+  operation: string,
+  body: unknown,
+  capability = "cd".repeat(32),
+  extraHeaders: Record<string, string | null> = {},
+  origin = "https://rendezvous.test",
+) {
+  const headers = new Headers({
+    authorization: `Bearer ${capability}`,
+    "content-type": "application/json",
+    "CF-Connecting-IP": "203.0.113.12",
+  });
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    if (value === null) {
+      headers.delete(key);
+    } else {
+      headers.set(key, value);
+    }
+  }
+  return new Request(`${origin}/live-activities/${operation}`, {
+    method: "POST",
+    headers,
     body: JSON.stringify(body),
   });
 }
 
 interface StoredMonitor {
-  token: string; expiresAt: number; latest?: BuildState; pending?: BuildState;
-  failures: number; nextAttempt: number; ended: boolean;
+  token: string;
+  bundleId?: string;
+  expiresAt: number;
+  latest?: BuildState;
+  pending?: BuildState;
+  failures: number;
+  nextAttempt: number;
+  lastDeliveredAt?: number;
+  ended: boolean;
 }
 function read(state: DurableObjectState): StoredMonitor {
   const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM monitor WHERE key = 'monitor'").one();
@@ -46,6 +87,8 @@ describe("build activity API", () => {
     expect((await worker.fetch(request("register", { ...registration, token: "bad" }), environment)).status).toBe(400);
     expect((await worker.fetch(request("register", { ...registration, extra: "x".repeat(5000) }), environment)).status).toBe(400);
     expect((await worker.fetch(request("register", { ...registration, runKey: "blau/made/123/../../other" }), environment)).status).toBe(400);
+    expect((await worker.fetch(request("register", { ...registration, bundleId: "com.evil.app" }), environment)).status).toBe(400);
+    expect((await worker.fetch(request("register", { ...registration, app: "walkie", bundleId: "app.blau.plotter" }), environment)).status).toBe(400);
   });
 
   it("registers, binds one attempt, accepts an update and revokes without exposing credentials", async () => {
@@ -56,6 +99,41 @@ describe("build activity API", () => {
     expect((await worker.fetch(request("update", { runKey: "blau/made/123/1", state: running() }), environment)).status).toBe(409);
     expect((await worker.fetch(request("update", { runKey, state: running() }), environment)).status).toBe(202);
     expect((await worker.fetch(request("end", { runKey }), environment)).status).toBe(204);
+  });
+
+  it("accepts case-insensitive content-type and supports local-development source fallback", async () => {
+    const { environment: prodEnv } = await signingEnvironment("production");
+    const { environment: devEnv } = await signingEnvironment("development");
+
+    // Case-insensitive Content-Type header (Application/JSON; charset=utf-8).
+    const mixedCase = await worker.fetch(
+      request("register", registration, "ef".repeat(32), {
+        "content-type": "Application/JSON; charset=utf-8",
+      }),
+      prodEnv,
+    );
+    expect(mixedCase.status).toBe(204);
+
+    // Missing CF-Connecting-IP rejected in production even on localhost.
+    const prodNoIp = await worker.fetch(
+      request("register", registration, "11".repeat(32), { "CF-Connecting-IP": null }, "http://localhost:8787"),
+      prodEnv,
+    );
+    expect(prodNoIp.status).toBe(403);
+
+    // Missing CF-Connecting-IP allowed on localhost in development/test.
+    const devLocalhost = await worker.fetch(
+      request("register", registration, "22".repeat(32), { "CF-Connecting-IP": null }, "http://localhost:8787"),
+      devEnv,
+    );
+    expect(devLocalhost.status).toBe(204);
+
+    // Missing CF-Connecting-IP still rejected for non-localhost in development.
+    const devRemote = await worker.fetch(
+      request("register", registration, "33".repeat(32), { "CF-Connecting-IP": null }, "https://rendezvous.test"),
+      devEnv,
+    );
+    expect(devRemote.status).toBe(403);
   });
 
   it("rejects stale, future, inconsistent and unrecognized content state", () => {
@@ -71,6 +149,108 @@ describe("build activity API", () => {
 });
 
 describe("durable build delivery", () => {
+  it("delivers fresh updates and completions immediately without a 1s alarm wait", async () => {
+    const { environment } = await signingEnvironment();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const stub = room();
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const activity = new BuildActivityRoom(state, environment);
+      expect(await activity.register({ ...registration, bundleId: "app.blau.plotter" })).toBe(204);
+
+      // Fresh in_progress update pushes immediately (0 alarm wait).
+      const first = running();
+      expect(await activity.update(runKey, first)).toBe(202);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(read(state).pending).toBeUndefined();
+      expect(read(state).ended).toBe(false);
+      const [, firstInit] = fetchSpy.mock.calls[0];
+      expect(new Headers(firstInit?.headers).get("apns-topic")).toBe("app.blau.plotter.push-type.liveactivity");
+
+      // Rapid non-terminal update within < 1s is coalesced to alarm rather than spamming APNs.
+      const rapid = { ...first, checkedAt: first.checkedAt + 0.2 };
+      expect(await activity.update(runKey, rapid)).toBe(202);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(read(state).pending).toEqual(rapid);
+
+      // Completion bypasses the 1s throttle and pushes immediately with priority 10!
+      const complete = {
+        ...first,
+        status: "completed",
+        conclusion: "success",
+        finishedAt: first.checkedAt + 0.5,
+        checkedAt: first.checkedAt + 0.5,
+      };
+      expect(await activity.update(runKey, complete)).toBe(202);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const [, secondInit] = fetchSpy.mock.calls[1];
+      expect(new Headers(secondInit?.headers).get("apns-priority")).toBe("10");
+      expect(new Headers(secondInit?.headers).get("apns-topic")).toBe("app.blau.plotter.push-type.liveactivity");
+      expect(read(state).ended).toBe(true);
+      expect(read(state).token).toBe("");
+      expect(read(state).pending).toBeUndefined();
+    });
+  });
+
+  it("delivers end() cancellation immediately without alarm delay", async () => {
+    const { environment } = await signingEnvironment();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const stub = room();
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const activity = new BuildActivityRoom(state, environment);
+      expect(await activity.register({ ...registration, app: "copilot" })).toBe(204);
+      expect(await activity.update(runKey, running())).toBe(202);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      expect(await activity.end(runKey)).toBe(204);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const [, endInit] = fetchSpy.mock.calls[1];
+      expect(new Headers(endInit?.headers).get("apns-topic")).toBe("app.blau.plotter.push-type.liveactivity");
+      expect(JSON.parse(String(endInit?.body)).aps).toMatchObject({
+        event: "end",
+        "content-state": { status: "completed", conclusion: "cancelled" },
+      });
+      expect(read(state).ended).toBe(true);
+      expect(read(state).token).toBe("");
+    });
+  });
+
+  it("reuses the isolate-scoped ES256 key and JWT across multiple BuildActivityRoom instances", async () => {
+    const { environment } = await signingEnvironment();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const importSpy = vi.spyOn(crypto.subtle, "importKey");
+    const signSpy = vi.spyOn(crypto.subtle, "sign");
+
+    const stubA = room();
+    const stubB = room();
+
+    await runInDurableObject(stubA, async (_instance, state) => {
+      const activity = new BuildActivityRoom(state, environment);
+      await activity.register(registration);
+      await activity.update(runKey, running());
+    });
+    await runInDurableObject(stubB, async (_instance, state) => {
+      const activity = new BuildActivityRoom(state, environment);
+      await activity.register({ ...registration, runKey: "blau/made/999/1" });
+      await activity.update("blau/made/999/1", running());
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(importSpy).toHaveBeenCalledTimes(1);
+    expect(signSpy).toHaveBeenCalledTimes(1);
+    const authA = new Headers(fetchSpy.mock.calls[0][1]?.headers).get("authorization");
+    const authB = new Headers(fetchSpy.mock.calls[1][1]?.headers).get("authorization");
+    expect(authA).toBe(authB);
+
+    // After the 50-minute TTL expires, JWT refreshes without re-importing PKCS#8 key.
+    const futureSeconds = Math.floor(Date.now() / 1000) + 51 * 60;
+    const refreshed = await cachedProviderToken(environment, futureSeconds);
+    expect(`bearer ${refreshed}`).not.toBe(authA);
+    expect(importSpy).toHaveBeenCalledTimes(1);
+    expect(signSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("coalesces updates and prevents replay or a terminal result regressing", async () => {
     const stub = room();
     await stub.register(registration);
@@ -84,15 +264,17 @@ describe("durable build delivery", () => {
     await runInDurableObject(stub, (_, state) => { expect(read(state).pending).toEqual(complete); });
   });
 
-  it("rotates tokens without extending the eight-hour lifetime", async () => {
+  it("rotates tokens without extending the eight-hour lifetime and prevents bundleId changes", async () => {
     const stub = room();
-    await stub.register(registration);
+    await stub.register({ ...registration, bundleId: "app.blau.plotter" });
     const before = await runInDurableObject(stub, (_, state) => read(state).expiresAt);
     expect(await stub.register({ ...registration, token: "ef".repeat(32) })).toBe(204);
     await runInDurableObject(stub, (_, state) => {
       expect(read(state).token).toBe("ef".repeat(32));
+      expect(read(state).bundleId).toBe("app.blau.plotter");
       expect(read(state).expiresAt).toBe(before);
     });
+    expect(await stub.register({ ...registration, bundleId: "app.blau.copilot" })).toBe(409);
     expect(await stub.register({ ...registration, runKey: "blau/made/123/3" })).toBe(409);
   });
 
@@ -129,20 +311,69 @@ describe("durable build delivery", () => {
     expect(await stub.update(runKey, running())).toBe(410);
   });
 
-  it("drops an invalid APNs token and never retries it", async () => {
+  it("drops an invalid APNs token on 410 or 400 BadDeviceToken, but keeps token on transient 400", async () => {
     const { environment } = await signingEnvironment();
-    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 410 }));
-    const stub = room();
-    await stub.register(registration);
-    await stub.update(runKey, running());
-    await runInDurableObject(stub, async (_, state) => {
+
+    // 410 Unregistered -> permanent end & token wipe.
+    const fetch410 = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 410 }));
+    const stub410 = room();
+    await stub410.register(registration);
+    await stub410.update(runKey, running());
+    await runInDurableObject(stub410, async (_, state) => {
       const instance = new BuildActivityRoom(state, environment);
       await instance.alarm();
       await instance.alarm();
       expect(read(state).ended).toBe(true);
       expect(read(state).token).toBe("");
     });
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch410).toHaveBeenCalledTimes(1);
+    fetch410.mockRestore();
+
+    // 400 BadDeviceToken -> permanent end & token wipe.
+    const fetchBadToken = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ reason: "BadDeviceToken" }), { status: 400 }),
+    );
+    const stubBadToken = room();
+    await stubBadToken.register(registration);
+    await stubBadToken.update(runKey, running());
+    await runInDurableObject(stubBadToken, async (_, state) => {
+      await new BuildActivityRoom(state, environment).alarm();
+      expect(read(state).ended).toBe(true);
+      expect(read(state).token).toBe("");
+    });
+    expect(fetchBadToken).toHaveBeenCalledTimes(1);
+    fetchBadToken.mockRestore();
+
+    // Transient/recoverable 400 (e.g., IdleTimeout) -> does NOT end or wipe token; retries!
+    let transientCalls = 0;
+    const fetchTransient400 = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => {
+        transientCalls += 1;
+        return transientCalls === 1
+          ? new Response(JSON.stringify({ reason: "IdleTimeout" }), { status: 400 })
+          : new Response(null, { status: 200 });
+      });
+    const stubTransient = room();
+    await stubTransient.register(registration);
+    await stubTransient.update(runKey, running());
+    await runInDurableObject(stubTransient, async (_, state) => {
+      const instance = new BuildActivityRoom(state, environment);
+      await instance.alarm();
+      const afterFail = read(state);
+      expect(afterFail.ended).toBe(false);
+      expect(afterFail.token).toBe(registration.token);
+      expect(afterFail.failures).toBe(1);
+      expect(afterFail.pending).toBeDefined();
+
+      write(state, { ...afterFail, nextAttempt: 0 });
+      await instance.alarm();
+      expect(read(state).ended).toBe(false);
+      expect(read(state).pending).toBeUndefined();
+      expect(read(state).failures).toBe(0);
+    });
+    expect(fetchTransient400).toHaveBeenCalledTimes(2);
   });
 
   it("deletes expired records and cached provider tokens without sending a push", async () => {

@@ -26,6 +26,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -941,11 +942,58 @@ int drone_pipe_spawn(
 
 static void configure_tcp_socket(int fd) {
     int one = 1;
+    int keepidle = 15;
+    int keepintvl = 5;
+    int keepcnt = 3;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#if defined(TCP_KEEPIDLE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+#elif defined(TCP_KEEPALIVE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepidle, sizeof(keepidle));
+#endif
+#ifdef TCP_KEEPINTVL
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+#endif
+#ifdef TCP_KEEPCNT
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+#endif
 #ifdef __APPLE__
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+}
+
+int drone_tcp_set_nonblock(int fd, int nonblock) {
+    if (fd < 0) { errno = EINVAL; return -1; }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -1;
+    int next = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return fcntl(fd, F_SETFL, next);
+}
+
+int drone_tcp_get_keepalive(int fd, int *out_idle, int *out_intvl, int *out_cnt) {
+    if (fd < 0) { errno = EINVAL; return -1; }
+    int idle = -1;
+    int intvl = -1;
+    int cnt = -1;
+    socklen_t len = sizeof(int);
+#if defined(TCP_KEEPIDLE)
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &len) != 0) return -1;
+#elif defined(TCP_KEEPALIVE)
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &len) != 0) return -1;
+#endif
+#ifdef TCP_KEEPINTVL
+    len = sizeof(int);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, &len) != 0) return -1;
+#endif
+#ifdef TCP_KEEPCNT
+    len = sizeof(int);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, &len) != 0) return -1;
+#endif
+    if (out_idle) *out_idle = idle;
+    if (out_intvl) *out_intvl = intvl;
+    if (out_cnt) *out_cnt = cnt;
+    return 0;
 }
 
 int drone_tcp_listen(const char *host, uint16_t port, uint16_t *bound_port) {
@@ -1019,6 +1067,26 @@ int drone_tcp_accept(int listen_fd, int timeout_ms) {
     if (client < 0) return -1;
 #ifndef __linux__
     if (set_fd_cloexec(client) != 0) return close_with_errno(client, errno);
+#endif
+    configure_tcp_socket(client);
+    return client;
+}
+
+int drone_tcp_accept_nonblock(int listen_fd) {
+    if (listen_fd < 0) { errno = EINVAL; return -1; }
+    int client;
+    do {
+#ifdef __linux__
+        client = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
+        client = accept(listen_fd, NULL, NULL);
+#endif
+    } while (client < 0 && errno == EINTR);
+    if (client < 0) return -1;
+#ifndef __linux__
+    if (set_fd_cloexec(client) != 0 || set_fd_nonblock(client) != 0) {
+        return close_with_errno(client, errno);
+    }
 #endif
     configure_tcp_socket(client);
     return client;
@@ -1114,6 +1182,131 @@ int drone_tcp_send_all(int fd, const void *data, size_t size, int timeout_ms) {
     return 0;
 }
 
+ssize_t drone_tcp_send_vectored(int fd, const struct drone_iovec *iovs, size_t iov_count) {
+    if (fd < 0 || !iovs || iov_count == 0 || iov_count > DRONE_TCP_IOV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct iovec raw[DRONE_TCP_IOV_MAX];
+    size_t active = 0;
+    for (size_t i = 0; i < iov_count; i++) {
+        if (iovs[i].len == 0) continue;
+        if (!iovs[i].base) { errno = EINVAL; return -1; }
+        raw[active].iov_base = (void *)iovs[i].base;
+        raw[active].iov_len = iovs[i].len;
+        active++;
+    }
+    if (active == 0) return 0;
+
+#ifdef __linux__
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = raw;
+    msg.msg_iovlen = active;
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == ENOTSOCK) {
+        do {
+            n = writev(fd, raw, (int)active);
+        } while (n < 0 && errno == EINTR);
+    }
+    return n;
+#else
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+        ssize_t n;
+        do {
+            n = writev(fd, raw, (int)active);
+        } while (n < 0 && errno == EINTR);
+        return n;
+    }
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = raw;
+    msg.msg_iovlen = (int)active;
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == ENOTSOCK) {
+        do {
+            n = writev(fd, raw, (int)active);
+        } while (n < 0 && errno == EINTR);
+    }
+    return n;
+#endif
+}
+
+int drone_tcp_send_vectored_all(int fd, const struct drone_iovec *iovs, size_t iov_count, int timeout_ms) {
+    if (fd < 0 || !iovs || iov_count == 0 || iov_count > DRONE_TCP_IOV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct drone_iovec cur[DRONE_TCP_IOV_MAX];
+    size_t active = 0;
+    for (size_t i = 0; i < iov_count; i++) {
+        if (iovs[i].len == 0) continue;
+        if (!iovs[i].base) { errno = EINVAL; return -1; }
+        cur[active++] = iovs[i];
+    }
+    if (active == 0) return 0;
+
+    size_t idx = 0;
+    int64_t deadline = timeout_ms > 0 ? monotonic_milliseconds() + timeout_ms : -1;
+    while (idx < active) {
+        ssize_t n = drone_tcp_send_vectored(fd, &cur[idx], active - idx);
+        if (n > 0) {
+            size_t remaining = (size_t)n;
+            while (idx < active && remaining > 0) {
+                if (remaining >= cur[idx].len) {
+                    remaining -= cur[idx].len;
+                    idx++;
+                } else {
+                    cur[idx].base = (const uint8_t *)cur[idx].base + remaining;
+                    cur[idx].len -= remaining;
+                    remaining = 0;
+                }
+            }
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int wait_ms = -1;
+            if (deadline >= 0) {
+                int64_t left = deadline - monotonic_milliseconds();
+                if (left <= 0) { errno = ETIMEDOUT; return -1; }
+                wait_ms = (int)(left > INT_MAX ? INT_MAX : left);
+            }
+            struct pollfd pfd = {.fd = fd, .events = POLLOUT, .revents = 0};
+            int ready;
+            do {
+                ready = poll(&pfd, 1, wait_ms);
+            } while (ready < 0 && errno == EINTR && (deadline < 0 || monotonic_milliseconds() < deadline));
+            if (ready == 0) { errno = ETIMEDOUT; return -1; }
+            if (ready < 0) return -1;
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLOUT) == 0) {
+                errno = EPIPE;
+                return -1;
+            }
+            continue;
+        }
+        if (n == 0) { errno = EPIPE; return -1; }
+        return -1;
+    }
+    return 0;
+}
+
+ssize_t drone_tcp_recv_some(int fd, void *data, size_t max_size) {
+    if (fd < 0 || !data || max_size == 0) { errno = EINVAL; return -1; }
+    size_t capped = max_size > DRONE_TCP_RECV_MAX_CHUNK ? DRONE_TCP_RECV_MAX_CHUNK : max_size;
+    ssize_t n;
+    do {
+        n = recv(fd, data, capped, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
 int drone_tcp_recv_exact(int fd, void *data, size_t size, int timeout_ms) {
     if (fd < 0 || (!data && size > 0)) { errno = EINVAL; return -1; }
     uint8_t *bytes = (uint8_t *)data;
@@ -1136,6 +1329,109 @@ int drone_tcp_recv_exact(int fd, void *data, size_t size, int timeout_ms) {
         offset += (size_t)n;
     }
     return 0;
+}
+
+int drone_poll_wait(struct drone_poll_entry *entries, size_t count, int timeout_ms) {
+    if (count > 0 && !entries) { errno = EINVAL; return -1; }
+    if (count == 0) {
+        if (timeout_ms <= 0) return 0;
+        struct timespec req = {
+            .tv_sec = timeout_ms / 1000,
+            .tv_nsec = (long)(timeout_ms % 1000) * 1000000L
+        };
+        (void)nanosleep(&req, NULL);
+        return 0;
+    }
+
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = stack_pfds;
+    if (count > 64) {
+        pfds = (struct pollfd *)calloc(count, sizeof(struct pollfd));
+        if (!pfds) { errno = ENOMEM; return -1; }
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        pfds[i].fd = entries[i].fd;
+        short ev = 0;
+        if ((entries[i].events & DRONE_POLL_IN) != 0) ev |= POLLIN;
+        if ((entries[i].events & DRONE_POLL_OUT) != 0) ev |= POLLOUT;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+        entries[i].revents = 0;
+    }
+
+    int64_t deadline = timeout_ms > 0 ? monotonic_milliseconds() + timeout_ms : -1;
+    int ready = 0;
+    for (;;) {
+        int wait_ms = timeout_ms;
+        if (deadline >= 0) {
+            int64_t left = deadline - monotonic_milliseconds();
+            if (left <= 0) { ready = 0; break; }
+            wait_ms = (int)(left > INT_MAX ? INT_MAX : left);
+        }
+        ready = poll(pfds, (nfds_t)count, wait_ms);
+        if (ready >= 0 || errno != EINTR) break;
+        if (timeout_ms == 0) { ready = 0; break; }
+    }
+
+    int saved_errno = errno;
+    if (ready > 0) {
+        for (size_t i = 0; i < count; i++) {
+            uint16_t rev = 0;
+            if ((pfds[i].revents & POLLIN) != 0) rev |= DRONE_POLL_IN;
+            if ((pfds[i].revents & POLLOUT) != 0) rev |= DRONE_POLL_OUT;
+            if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) rev |= DRONE_POLL_ERR;
+            if ((pfds[i].revents & POLLHUP) != 0) rev |= DRONE_POLL_HUP;
+            entries[i].revents = rev;
+        }
+    }
+    if (pfds != stack_pfds) free(pfds);
+    errno = saved_errno;
+    return ready;
+}
+
+int drone_wakeup_pipe_open(int *read_fd, int *write_fd) {
+    if (!read_fd || !write_fd) { errno = EINVAL; return -1; }
+    int fds[2] = {-1, -1};
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
+#else
+    if (pipe(fds) < 0) return -1;
+    if (set_fd_cloexec(fds[0]) != 0 || set_fd_cloexec(fds[1]) != 0 ||
+        set_fd_nonblock(fds[0]) != 0 || set_fd_nonblock(fds[1]) != 0) {
+        int err = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = err;
+        return -1;
+    }
+    int no_sigpipe = 1;
+    (void)fcntl(fds[1], F_SETNOSIGPIPE, no_sigpipe);
+#endif
+    *read_fd = fds[0];
+    *write_fd = fds[1];
+    return 0;
+}
+
+void drone_wakeup_pipe_signal(int write_fd) {
+    if (write_fd < 0) return;
+    uint8_t byte = 1;
+    ssize_t rc;
+    do {
+        rc = write(write_fd, &byte, 1);
+    } while (rc < 0 && errno == EINTR);
+    (void)rc;
+}
+
+void drone_wakeup_pipe_drain(int read_fd) {
+    if (read_fd < 0) return;
+    uint8_t scratch[64];
+    for (;;) {
+        ssize_t n = read(read_fd, scratch, sizeof(scratch));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
 }
 
 void drone_tcp_close(int fd) {

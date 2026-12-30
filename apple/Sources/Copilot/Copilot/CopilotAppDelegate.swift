@@ -1,6 +1,57 @@
 import SwiftUI
 import UIKit
 
+/// Starts peer discovery/connection immediately at launch off `@MainActor`,
+/// strictly gated on `isProtectedDataAvailable` so locked-device wakes never
+/// touch or poison Keychain (#560).
+@MainActor
+final class CopilotLaunchPrewarmer {
+    private let isProtectedDataAvailable: @MainActor () -> Bool
+    private let notificationCenter: NotificationCenter
+    private let startLink: @MainActor () -> Void
+    private var protectedDataObserver: (any NSObjectProtocol)?
+    private(set) var didStart = false
+
+    init(
+        isProtectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        notificationCenter: NotificationCenter = .default,
+        startLink: @escaping @MainActor () -> Void
+    ) {
+        self.isProtectedDataAvailable = isProtectedDataAvailable
+        self.notificationCenter = notificationCenter
+        self.startLink = startLink
+    }
+
+    isolated deinit {
+        if let observer = protectedDataObserver {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    func startIfAllowed() {
+        guard !didStart else { return }
+        if isProtectedDataAvailable() {
+            didStart = true
+            if let observer = protectedDataObserver {
+                notificationCenter.removeObserver(observer)
+                protectedDataObserver = nil
+            }
+            startLink()
+            return
+        }
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = notificationCenter.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.startIfAllowed()
+            }
+        }
+    }
+}
+
 @main
 final class CopilotAppDelegate: UIResponder, UIApplicationDelegate {
     /// The paired, encrypted link to Pilot. One per process: FrameLink is
@@ -12,11 +63,19 @@ final class CopilotAppDelegate: UIResponder, UIApplicationDelegate {
         deferInitialCacheLoad: true,
         persistenceDebounce: .milliseconds(300)
     )
+    static let launchPrewarmer = CopilotLaunchPrewarmer {
+        link.start()
+    }
     private static var didStartAfterFirstFrame = false
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         StartupBenchmarkProbe.shared.mark("did_finish_launching")
+        if !Self.link.isDemoMode {
+            // `MirrorModel.start()` creates `FrameReceiver` off `@MainActor`,
+            // overlapping peer discovery with window setup once unlocked.
+            Self.launchPrewarmer.startIfAllowed()
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(restoreWindowIfNeeded),
                                                name: UIScene.willEnterForegroundNotification, object: nil)
         return true
@@ -35,13 +94,17 @@ final class CopilotAppDelegate: UIResponder, UIApplicationDelegate {
         delegate.installWindow(in: scene)
     }
 
-    /// Starts cached state hydration and the encrypted Pilot link right after
-    /// the first frame commits, keeping Keychain and disk I/O off cold launch.
+    /// Starts cached state hydration and ensures the encrypted Pilot link is
+    /// started (if not already pre-warmed at launch) after the first frame commits.
     static func startAfterFirstFrame() {
         guard !didStartAfterFirstFrame else { return }
         didStartAfterFirstFrame = true
         store.loadCachedStateIfNeeded()
-        link.start()
+        if link.isDemoMode {
+            link.start()
+        } else {
+            launchPrewarmer.startIfAllowed()
+        }
     }
 
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,

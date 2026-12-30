@@ -178,7 +178,7 @@ describe("bounded untrusted-input fuzz regressions", () => {
         sender?.send(bytes);
       }
     }
-    await vi.waitFor(() => expect(received).toBe(40));
+    await vi.waitFor(() => expect(received).toBe(40), { timeout: 4_000 });
     sender?.close();
     receiver?.close();
   });

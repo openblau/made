@@ -45,11 +45,15 @@ final class PilotApp {
         return sender
     }
     private var _screenMirror: ScreenMirror?
+    var hasInitializedScreenMirror: Bool { _screenMirror != nil }
     var screenMirror: ScreenMirror {
         if let _screenMirror { return _screenMirror }
         let mirror = ScreenMirror(sender: frameSender)
         mirror.setMainWindowID(mainWindowID)
-        mirror.onClientConnected = { [weak self] in self?._dashboardPublisher?.republish() }
+        mirror.onClientConnected = { [weak self] in
+            guard let self, self.companionsEnabled else { return }
+            self.republishDashboardsForCopilot()
+        }
         _screenMirror = mirror
         return mirror
     }
@@ -145,8 +149,15 @@ final class PilotApp {
     private var didSchedulePostLaunch = false
     private var postLaunchTask: Task<Void, Never>?
     var syncTimer: Timer?
+    var walkieSyncDebounceTask: Task<Void, Never>?
+    var walkieSyncObservationGeneration = 0
+    var walkieLastBroadcast = WalkieBroadcastSnapshot()
     var observedWalkieWorkspaceID: UUID?
+    var observedWalkieFocusedPaneID: UUID?
     var lastWalkieDetailSnapshot: WorkspaceDetailSnapshot?
+    var walkieDetailTask: Task<Void, Never>?
+    var walkieDetailTimer: Timer?
+    var walkieDetailGeneration = 0
     var mainWindow: PilotWindowController?
     var extensionWindow: PilotWindowController?
     private var settingsWindow: NSWindowController?
@@ -708,54 +719,70 @@ final class PilotApp {
         }
         for request in droneStore.pairingRequests.values { sharePairingPrompt(request) }
         let sender = frameSender
-        if sender.onClientCountChanged == nil {
-            sender.onClientCountChanged = { [weak self] clientCount in
-                Task { @MainActor in
-                    guard let self, self.companionsEnabled else { return }
-                    let hadClients = self.plotterClientCount > 0
-                    self.plotterClientCount = clientCount
-                    if clientCount > 0, !hadClients {
-                        if self.kneeboardWantsMirror { self.screenMirror.start() }
-                        self.kneeboardPublisher.start()
-                    }
-                    if clientCount == 0, hadClients {
-                        self._screenMirror?.stop()
-                        self.kneeboardPublisher.stop()
-                        self.kneeboardWantsMirror = false
-                    }
-                    self.refreshPresentations()
-                }
-            }
-            sender.onPairingRequestChanged = { [weak self] request in
-                Task { @MainActor in self?.plotterPairingRequest = request; self?.refreshPairingPrompts() }
-            }
-            sender.onAnnotationMessage = { [weak self] sequence, message in
-                Task { @MainActor in
-                    guard let self else { return }
-                    // Only acknowledge ink the model accepted within the
-                    // protocol's total stroke/point ceilings.
-                    guard self.remoteInkModel.handle(message) else { return }
-                    self.frameSender.sendAnnotationAck(sequence)
-                }
-            }
-            remoteInkModel.onLocalEdit = { [weak self] in self?._frameSender?.sendAnnotation($0) }
-            sender.onCopilotCommand = { [weak self] command in
-                Task { @MainActor in
-                    guard let self, self.companionsEnabled else { return }
-                    if case .setMirroring(let enabled) = command {
-                        self.kneeboardWantsMirror = enabled
-                        if enabled, self.plotterClientCount > 0 { self.screenMirror.start() } else { self._screenMirror?.stop() }
-                        return
-                    }
-                    if case .droneAction(let action) = command { self.handleCompanionDroneAction(action); return }
-                    self.kneeboardPublisher.handle(command)
-                }
-            }
-        }
+        bindCopilotFrameSender(sender)
         setupSync()
         sender.start()
         buildPush.restore()
         observation?.refresh()
+    }
+
+    func republishDashboardsForCopilot() {
+        _dashboardPublisher?.republish()
+    }
+
+    /// Wires `FrameSender` callbacks directly onto `PilotApp` so native Copilot
+    /// clients (`wantsMirroring == false`) receive initial dashboard snapshots
+    /// without initializing the lazy `ScreenMirror` capture stack (#552).
+    func bindCopilotFrameSender(_ sender: FrameSender) {
+        guard sender.onClientCountChanged == nil else { return }
+        sender.onClientCountChanged = { [weak self] clientCount in
+            Task { @MainActor in
+                guard let self, self.companionsEnabled else { return }
+                let hadClients = self.plotterClientCount > 0
+                self.plotterClientCount = clientCount
+                if clientCount > 0, !hadClients {
+                    if self.kneeboardWantsMirror { self.screenMirror.start() }
+                    self.kneeboardPublisher.start()
+                }
+                if clientCount == 0, hadClients {
+                    self._screenMirror?.stop()
+                    self.kneeboardPublisher.stop()
+                    self.kneeboardWantsMirror = false
+                }
+                self.refreshPresentations()
+            }
+        }
+        sender.onClientConnected = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.companionsEnabled else { return }
+                self.republishDashboardsForCopilot()
+            }
+        }
+        sender.onPairingRequestChanged = { [weak self] request in
+            Task { @MainActor in self?.plotterPairingRequest = request; self?.refreshPairingPrompts() }
+        }
+        sender.onAnnotationMessage = { [weak self] sequence, message in
+            Task { @MainActor in
+                guard let self else { return }
+                // Only acknowledge ink the model accepted within the
+                // protocol's total stroke/point ceilings.
+                guard self.remoteInkModel.handle(message) else { return }
+                self.frameSender.sendAnnotationAck(sequence)
+            }
+        }
+        remoteInkModel.onLocalEdit = { [weak self] in self?._frameSender?.sendAnnotation($0) }
+        sender.onCopilotCommand = { [weak self] command in
+            Task { @MainActor in
+                guard let self, self.companionsEnabled else { return }
+                if case .setMirroring(let enabled) = command {
+                    self.kneeboardWantsMirror = enabled
+                    if enabled, self.plotterClientCount > 0 { self.screenMirror.start() } else { self._screenMirror?.stop() }
+                    return
+                }
+                if case .droneAction(let action) = command { self.handleCompanionDroneAction(action); return }
+                self.kneeboardPublisher.handle(command)
+            }
+        }
     }
 
     private func refreshObservedState() {
@@ -773,10 +800,10 @@ final class PilotApp {
             if lastPeerConnected {
                 for prompt in CompanionPromptCoordinator.shared.pending { _syncService?.send(.interactivePrompt(prompt)) }
                 sendLocalDeviceStatus(); secureIdentity.refreshPeer(); secureIdentity.announce()
+                handleWalkieConnected()
             } else {
                 walkieDeliveryQueue.reset()
-                observedWalkieWorkspaceID = nil
-                lastWalkieDetailSnapshot = nil
+                handleWalkieDisconnected()
             }
         }
         let audioDescription = String(describing: headphoneDetector.audioOutput)
@@ -871,6 +898,12 @@ final class PilotApp {
         notificationTokens.removeAll()
         syncTimer?.invalidate()
         syncTimer = nil
+        walkieSyncDebounceTask?.cancel()
+        walkieSyncDebounceTask = nil
+        walkieDetailTask?.cancel()
+        walkieDetailTask = nil
+        walkieDetailTimer?.invalidate()
+        walkieDetailTimer = nil
         pairingPrompts.shutdown()
         commitPendingEdits()
         (messagingWindow?.window?.contentViewController as? PilotSecureMessagingViewController)?.shutdown()

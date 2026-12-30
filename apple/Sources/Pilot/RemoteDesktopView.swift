@@ -456,7 +456,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         automatic.action = #selector(autoChanged)
         highPerformance.target = self
         highPerformance.action = #selector(highPerformanceChanged)
-        highPerformance.toolTip = "Preferred connection mode. This build currently connects using Standard VNC."
+        highPerformance.toolTip = "Use display-link frame pacing and ZRLE encoding for smoother motion."
         highPerformance.state = isLive && VNCPreferences.isHighPerformanceEnabled(id: connection.id) ? .on : .off
         clipboard.target = self
         clipboard.action = #selector(clipboardChanged)
@@ -519,6 +519,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         if visible {
             _ = view
             restoreCredentials()
+            reconnectIfReapedInBackground()
             render()
             observation.start(tracking: { [weak self] in
                 guard let self else { return }
@@ -548,10 +549,29 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         automatic.isEnabled = hasSaved
         automatic.state = VNCPreferences.isAutoConnectEnabled(id: connection.id, hasSavedPassword: hasSaved) ? .on : .off
         password.stringValue = saved ?? ""
-        guard hasSaved, automatic.state == .on else { return }
+        let shouldAutoConnect = (hasSaved && automatic.state == .on)
+            || (session.shouldReconnectOnForeground && (hasSaved || !session.hadPasswordAtConnect))
+        guard shouldAutoConnect else { return }
         switch session.status {
         case .idle, .disconnected: connect()
         case .connecting, .connected, .failed: break
+        }
+    }
+
+    private func reconnectIfReapedInBackground() {
+        guard isLive, session.shouldReconnectOnForeground else { return }
+        switch session.status {
+        case .idle, .disconnected:
+            if password.stringValue.isEmpty, let saved = VNCKeychain.load(id: connection.id), !saved.isEmpty {
+                password.stringValue = saved
+            }
+            if !password.stringValue.isEmpty || !session.hadPasswordAtConnect {
+                connect()
+            } else {
+                session.consumeReconnectOnForeground()
+            }
+        case .connecting, .connected, .failed:
+            session.consumeReconnectOnForeground()
         }
     }
 
@@ -598,12 +618,19 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         }
         viewer?.update(generation: session.framebufferGeneration, onActivate: onActivate)
         switch session.status {
-        case .connected: status.stringValue = "Connected · Standard VNC"; status.textColor = .systemGreen
+        case .connected:
+            let mode = session.activeConnection?.settings.useDisplayLink == true
+                ? "High Performance"
+                : "Standard VNC"
+            status.stringValue = "Connected · \(mode)"
+            status.textColor = .systemGreen
         case .connecting: status.stringValue = "Connecting…"; status.textColor = .systemOrange
         case .failed: status.stringValue = "Not connected"; status.textColor = .systemRed
         case .idle, .disconnected: status.stringValue = "Not connected"; status.textColor = .secondaryLabelColor
         }
-        reconnect.isHidden = !session.isLive || session.activeConnection?.settings.isClipboardRedirectionEnabled == (clipboard.state == .on)
+        let settingsMatch = session.activeConnection?.settings.isClipboardRedirectionEnabled == (clipboard.state == .on)
+            && session.activeConnection?.settings.useDisplayLink == (highPerformance.state == .on)
+        reconnect.isHidden = !session.isLive || settingsMatch
         setSelected(selected)
     }
 
@@ -705,7 +732,8 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         VNCPreferences.setHighPerformanceEnabled(highPerformance.state == .on, id: connection.id)
         session.connect(host: connection.host, port: connection.port, username: connection.username,
                         password: password.stringValue, savePasswordOnSuccess: save.state == .on,
-                        isClipboardRedirectionEnabled: clipboard.state == .on)
+                        isClipboardRedirectionEnabled: clipboard.state == .on,
+                        isHighPerformanceEnabled: highPerformance.state == .on)
         render()
     }
     @objc private func saveChanged() {

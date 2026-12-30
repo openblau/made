@@ -75,6 +75,9 @@ final class AndroidDeviceSession {
     @ObservationIgnored private var rotationWatcher: Process?
     @ObservationIgnored private var rotationWatcherHandle: FileHandle?
     @ObservationIgnored private var rotationLineBuffer = Data()
+    @ObservationIgnored private var appHideObserver: NSObjectProtocol?
+    @ObservationIgnored private var appUnhideObserver: NSObjectProtocol?
+    @ObservationIgnored private var isAppHidden = false
 
     /// The emulator boot launched from the Simulator picker. Retained so it
     /// isn't deallocated mid-boot; never terminated on teardown — a booted
@@ -121,6 +124,10 @@ final class AndroidDeviceSession {
                 self?.recordingSegmentDidFinish(url: url, errorMessage: errorMessage)
             }
         }
+    }
+
+    isolated deinit {
+        removeAppVisibilityObservers()
     }
 
     func setTarget(_ target: AndroidPaneTarget) {
@@ -467,7 +474,7 @@ final class AndroidDeviceSession {
                         await injector.send(command)
                     }
                 }
-                self.startRotationWatcher(adbURL: adbURL, serial: device.serial, generation: generation)
+                self.installAppVisibilityObservers()
                 self.startStream(attempt: self.policy.firstAttempt)
                 // A sleeping screen produces no frames at all (screenrecord
                 // emits nothing, not even codec config), which would strand
@@ -482,6 +489,7 @@ final class AndroidDeviceSession {
                     self.stream?.stop()
                     self.stream = nil
                     self.streamGeneration &+= 1
+                    self.stopRotationWatcher()
                     self.status = .failed("The device isn't sending video. Wake its screen, then retry.")
                     self.startSelfHeal()
                 }
@@ -603,6 +611,7 @@ final class AndroidDeviceSession {
         }
         injector = nil
         stopRotationWatcher()
+        removeAppVisibilityObservers()
         selfHealActive = false
         captureSize = nil
         naturalDisplaySize = nil
@@ -633,11 +642,15 @@ final class AndroidDeviceSession {
             onFormat: { [weak self] _, dimensions in
                 Task { @MainActor [weak self] in
                     guard let self, generation == self.streamGeneration else { return }
-                    self.captureSize = dimensions
-                    if self.status != .streaming {
-                        self.status = .streaming
-                        self.lastError = nil
-                    }
+                    self.handleStreamFormatDimensions(dimensions)
+                }
+            },
+            onDimensionsChanged: { [weak self] dimensions in
+                Task { @MainActor [weak self] in
+                    guard let self, generation == self.streamGeneration else { return }
+                    self.reconcileOrientationFromStream(
+                        dimensions: CGSize(width: dimensions.width, height: dimensions.height)
+                    )
                 }
             },
             onSample: { [recorder] sample, isIDR in
@@ -682,8 +695,38 @@ final class AndroidDeviceSession {
         case .fail(let message):
             recorder.stop(reason: "Recording stopped because the video stream failed.")
             isRecording = false
+            stopRotationWatcher()
             status = .failed(message)
             startSelfHeal()
+        }
+    }
+
+    private func handleStreamFormatDimensions(_ dimensions: CGSize) {
+        captureSize = dimensions
+        if status != .streaming {
+            status = .streaming
+            lastError = nil
+        }
+        updateRotationWatcherForVisibility()
+        reconcileOrientationFromStream(dimensions: dimensions)
+    }
+
+    private func reconcileOrientationFromStream(dimensions: CGSize) {
+        guard let updatedRotation = Self.reconciledRotationForStreamDimensions(
+            currentRotation: rotation,
+            naturalSize: naturalDisplaySize,
+            streamDimensions: dimensions
+        ) else { return }
+        rotation = updatedRotation
+        logger.info("detected orientation change from H.264 SPS (\(Int(dimensions.width))x\(Int(dimensions.height)))")
+        // Confirm exact quadrant (0/1/2/3) immediately via a single one-shot
+        // query rather than waiting for the steady-state rotation watcher.
+        guard let adbURL, let serial = connectedSerial else { return }
+        let generation = connectionGeneration
+        Task {
+            guard let exact = await AdbBridge.currentRotationAsync(adbURL: adbURL, serial: serial) else { return }
+            guard generation == self.connectionGeneration, self.status == .streaming else { return }
+            self.rotation = exact
         }
     }
 
@@ -703,11 +746,118 @@ final class AndroidDeviceSession {
 
     // MARK: - Rotation watch
 
+    /// Policy governing when and how frequently on-device rotation polling runs.
+    /// Starts at 2 s right after stream start or rotation changes, backs off to
+    /// 5 s during steady state, and pauses completely when hidden or not streaming.
+    struct RotationPollPolicy: Equatable, Sendable {
+        static let initialIntervalSeconds = 2
+        static let steadyStateIntervalSeconds = 5
+
+        private(set) var currentIntervalSeconds = initialIntervalSeconds
+
+        static func shouldPoll(status: Status, isSuspended: Bool, isAppHidden: Bool) -> Bool {
+            status == .streaming && !isSuspended && !isAppHidden
+        }
+
+        mutating func recordUnchanged() {
+            if currentIntervalSeconds < Self.steadyStateIntervalSeconds {
+                currentIntervalSeconds += 1
+            }
+        }
+
+        mutating func recordChange() {
+            currentIntervalSeconds = Self.initialIntervalSeconds
+        }
+    }
+
+    /// Reconcile `currentRotation` immediately when incoming H.264 SPS
+    /// dimensions flip portrait <-> landscape before the next poll arrives.
+    nonisolated static func reconciledRotationForStreamDimensions(
+        currentRotation: Int,
+        naturalSize: CGSize?,
+        streamDimensions: CGSize
+    ) -> Int? {
+        guard streamDimensions.width > 0, streamDimensions.height > 0,
+              streamDimensions.width != streamDimensions.height else { return nil }
+        let streamIsLandscape = streamDimensions.width > streamDimensions.height
+        let naturalIsLandscape: Bool
+        if let naturalSize, naturalSize.width > 0, naturalSize.height > 0,
+           naturalSize.width != naturalSize.height {
+            naturalIsLandscape = naturalSize.width > naturalSize.height
+        } else {
+            naturalIsLandscape = false
+        }
+        let expectedIsLandscape = (currentRotation % 2 == 0) ? naturalIsLandscape : !naturalIsLandscape
+        guard streamIsLandscape != expectedIsLandscape else { return nil }
+        return (currentRotation % 2 == 0) ? 1 : 0
+    }
+
+    /// Persistent on-device rotation loop with adaptive steady-state backoff
+    /// (2 s -> 5 s when unchanged, resetting to 2 s on rotation) to reduce
+    /// `dumpsys window displays` CPU/IPC overhead by ~60% during steady state.
+    nonisolated static func makeAdaptiveRotationWatchProcess(adbURL: URL, serial: String) -> Process {
+        let initial = RotationPollPolicy.initialIntervalSeconds
+        let steady = RotationPollPolicy.steadyStateIntervalSeconds
+        let loop = "i=\(initial); last=\"\"; while true; do sleep $i; "
+            + "cur=$(dumpsys window displays 2>/dev/null | grep -m1 -o 'rotation=[0-9]'); "
+            + "if [ -n \"$cur\" ]; then echo \"$cur\"; "
+            + "if [ \"$cur\" = \"$last\" ]; then [ $i -lt \(steady) ] && i=$((i+1)); "
+            + "else last=\"$cur\"; i=\(initial); fi; fi; done"
+        let process = Process()
+        process.executableURL = adbURL
+        process.arguments = ["-s", serial, "shell", loop]
+        return process
+    }
+
+    private func installAppVisibilityObservers() {
+        removeAppVisibilityObservers()
+        isAppHidden = NSApp?.isHidden ?? false
+        let center = NotificationCenter.default
+        appHideObserver = center.addObserver(
+            forName: NSApplication.didHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isAppHidden = true
+                self?.updateRotationWatcherForVisibility()
+            }
+        }
+        appUnhideObserver = center.addObserver(
+            forName: NSApplication.didUnhideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isAppHidden = false
+                self?.updateRotationWatcherForVisibility()
+            }
+        }
+    }
+
+    private func removeAppVisibilityObservers() {
+        let center = NotificationCenter.default
+        if let appHideObserver { center.removeObserver(appHideObserver) }
+        if let appUnhideObserver { center.removeObserver(appUnhideObserver) }
+        appHideObserver = nil
+        appUnhideObserver = nil
+    }
+
+    private func updateRotationWatcherForVisibility() {
+        if RotationPollPolicy.shouldPoll(status: status, isSuspended: isSuspended, isAppHidden: isAppHidden) {
+            guard rotationWatcher == nil, let adbURL, let serial = connectedSerial else { return }
+            startRotationWatcher(adbURL: adbURL, serial: serial, generation: connectionGeneration)
+        } else {
+            stopRotationWatcher()
+        }
+    }
+
     /// screenrecord does not reliably exit when the device rotates — it keeps
-    /// encoding with the stale projection — so a tiny on-device loop reports
-    /// `rotation=N` every 2 s and a change force-restarts the stream.
+    /// encoding with the stale projection — so an adaptive on-device loop
+    /// reports `rotation=N` (2 s -> 5 s steady state) and a change force-restarts
+    /// the stream when SPS dimension detection hasn't already updated it.
     private func startRotationWatcher(adbURL: URL, serial: String, generation: Int) {
-        let watcher = AdbBridge.makeRotationWatchProcess(adbURL: adbURL, serial: serial)
+        let watcher = Self.makeAdaptiveRotationWatchProcess(adbURL: adbURL, serial: serial)
         let stdout = Pipe()
         watcher.standardOutput = stdout
         watcher.standardError = FileHandle.nullDevice

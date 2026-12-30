@@ -173,6 +173,70 @@ struct DashboardPublisherTests {
         #expect(published.count == count)
     }
 
+    @Test("Incremental updates emit only the changed family while republish sends all families (#556)")
+    func perFamilyPublishVsFullRepublish() async throws {
+        let suite = "DashboardPublisherTests.PerFamily.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let runner = GitHubRunner(id: 1, name: "mac", os: "macos", status: "online", busy: false, labels: [])
+        let runners = RunnersStore(defaults: defaults, now: { now }, fetch: { _ in [runner] })
+        runners.add(RunnerScope(kind: .enterprise, name: "example"))
+
+        let publisher = DashboardPublisher(
+            actionWatcher: WorkspaceActionWatcher(),
+            usageStore: UsageStore(defaults: defaults),
+            agenticUsageStore: AgenticUsageStore(defaults: defaults, sources: [], cacheURL: nil),
+            runnersStore: runners,
+            defaults: defaults,
+            snapshotStore: DashboardSnapshotStore(directory: directory),
+            reloadTimelines: { _ in }
+        )
+        var published: [DashboardSnapshotEnvelope] = []
+        publisher.onEnvelopeChange = { published.append($0) }
+        publisher.start()
+        defer { publisher.stop() }
+        published.removeAll()
+
+        await runners.refreshSelected()
+        for _ in 0..<100 where published.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let incremental = try #require(published.last)
+        #expect(incremental.runners?.enterpriseName == "example")
+        #expect(incremental.actions == nil, "unchanged families must not be resent on a runners update")
+
+        published.removeAll()
+        publisher.republish()
+        let full = try #require(published.last)
+        #expect(full.actions != nil)
+        #expect(full.runners?.enterpriseName == "example")
+    }
+
+    @Test("Native Copilot authentication republishes dashboards without initializing lazy ScreenMirror (#552)")
+    func nativeCopilotRepublishesDashboardsWithoutScreenMirror() async throws {
+        let app = PilotApp(isolated: true)
+        app.preferences.set(true, forKey: SetupProgress.companionsKey)
+        var publishedEnvelopes: [DashboardSnapshotEnvelope] = []
+        app.dashboardPublisher.start()
+        app.dashboardPublisher.onEnvelopeChange = { publishedEnvelopes.append($0) }
+        app.bindCopilotFrameSender(app.frameSender)
+        defer { app.stop() }
+
+        #expect(!app.hasInitializedScreenMirror)
+        app.frameSender.onClientConnected?()
+        for _ in 0..<100 where publishedEnvelopes.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!publishedEnvelopes.isEmpty, "native Copilot must receive initial dashboards on connect")
+        #expect(!app.hasInitializedScreenMirror, "ScreenMirror must remain uninitialized for native Copilot")
+    }
+
     private func workflowRun(id: Int, checkedAt: Date) -> BuildWorkflowRun {
         BuildWorkflowRun(
             workspaceID: UUID(),

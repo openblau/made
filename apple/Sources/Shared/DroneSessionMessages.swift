@@ -460,6 +460,7 @@ enum DroneBinaryControl {
     static func encode(_ envelope: DroneEnvelope) throws -> Data? {
         var payload = Data()
         let tag: Tag
+        var extraFlags: UInt8 = 0
         switch (envelope.kind, envelope.body) {
         case (.ack, .empty): tag = .ack
         case (.heartbeat, .empty): tag = .heartbeat
@@ -471,10 +472,17 @@ enum DroneBinaryControl {
             tag = .windowUpdate
             try appendCount(bytes, to: &payload)
         case (.resize, .resize(let body)):
-            guard body.pixelWidth == nil, body.pixelHeight == nil else { return nil }
             tag = .resize
             DroneProtocolCodec.appendBE16(body.columns, to: &payload)
             DroneProtocolCodec.appendBE16(body.rows, to: &payload)
+            if let pixelWidth = body.pixelWidth {
+                extraFlags |= 16
+                DroneProtocolCodec.appendBE16(pixelWidth, to: &payload)
+            }
+            if let pixelHeight = body.pixelHeight {
+                extraFlags |= 32
+                DroneProtocolCodec.appendBE16(pixelHeight, to: &payload)
+            }
         case (.toolSyncChunkAck, .toolSyncChunkAck(let body)):
             tag = .syncAck
             DroneProtocolCodec.appendUUID(body.transferId, to: &payload)
@@ -492,7 +500,7 @@ enum DroneBinaryControl {
             if let digest = body.payloadSHA256 { payload.append(contentsOf: digest.utf8) }
         default: return nil
         }
-        var flags: UInt8 = 0
+        var flags: UInt8 = extraFlags
         if envelope.requestID != nil { flags |= 1 }
         if envelope.sessionID != nil { flags |= 2 }
         if envelope.lease != nil { flags |= 4 }
@@ -539,7 +547,8 @@ enum DroneBinaryControl {
         }
         guard try data[take(1)] == marker, let tag = Tag(rawValue: try data[take(1)]) else { throw DroneProtocolError.malformedMessage }
         let flags = try data[take(1)]
-        guard flags < 16 else { throw DroneProtocolError.malformedMessage }
+        let allowedFlags: UInt8 = tag == .resize ? 0x3F : 0x0F
+        guard (flags & ~allowedFlags) == 0 else { throw DroneProtocolError.malformedMessage }
         let request = flags & 1 == 0 ? nil : try uuid()
         let session = flags & 2 == 0 ? nil : DroneSessionID(rawValue: try uuid())
         let lease = flags & 4 == 0 ? nil : DroneProtocolCodec.readLease(data, at: try take(DroneProtocolCodec.leaseBinaryBytes))
@@ -555,7 +564,11 @@ enum DroneBinaryControl {
         case .windowUpdate: kind = .windowUpdate; body = .windowUpdate(try count())
         case .resize:
             kind = .resize
-            body = .resize(DroneResizeBody(columns: DroneProtocolCodec.readBE16(data, at: try take(2)), rows: DroneProtocolCodec.readBE16(data, at: try take(2))))
+            let columns = DroneProtocolCodec.readBE16(data, at: try take(2))
+            let rows = DroneProtocolCodec.readBE16(data, at: try take(2))
+            let pixelWidth: UInt16? = flags & 16 == 0 ? nil : DroneProtocolCodec.readBE16(data, at: try take(2))
+            let pixelHeight: UInt16? = flags & 32 == 0 ? nil : DroneProtocolCodec.readBE16(data, at: try take(2))
+            body = .resize(DroneResizeBody(columns: columns, rows: rows, pixelWidth: pixelWidth, pixelHeight: pixelHeight))
         case .syncAck:
             kind = .toolSyncChunkAck
             body = .toolSyncChunkAck(DroneToolSyncChunkAck(transferId: try uuid(), chunkIndex: try count(), receivedBytes: try count()))
@@ -743,30 +756,47 @@ struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     }
 }
 
-extension DroneEnvelope {
-    var schedulingStream: UUID? {
-        // A request reply belongs to its request even when tagged with the
-        // session. It can release the peer's producer independently of stdout.
-        if kind == .ack, let requestID { return requestID }
-        return sessionID?.rawValue ?? requestID
+private final class DroneCompressionScratchPool: @unchecked Sendable {
+    final class Slot {
+        let scratch: UnsafeMutableRawPointer
+        let output: UnsafeMutablePointer<UInt8>
+        init(algorithm: compression_algorithm, outputCapacity: Int) {
+            scratch = .allocate(byteCount: max(1, compression_encode_scratch_buffer_size(algorithm)), alignment: 64)
+            output = .allocate(capacity: outputCapacity)
+        }
+        deinit { scratch.deallocate(); output.deallocate() }
+    }
+    private let lock = NSLock()
+    private let algorithm: compression_algorithm
+    private let outputCapacity: Int
+    private var slots: [Slot] = []
+    init(algorithm: compression_algorithm, outputCapacity: Int) { self.algorithm = algorithm; self.outputCapacity = outputCapacity }
+    func withSlot<R>(_ body: (Slot) -> R) -> R {
+        let slot = lock.withLock { slots.popLast() } ?? Slot(algorithm: algorithm, outputCapacity: outputCapacity)
+        defer { lock.withLock { if slots.count < 4 { slots.append(slot) } } }
+        return body(slot)
     }
 }
 
 /// Binary output flag 1 carries the original length followed by an LZ4 stream.
 enum DroneTerminalCompression {
+    private static let lz4Pool = DroneCompressionScratchPool(algorithm: COMPRESSION_LZ4, outputCapacity: DroneLimits.maxOutputChunkBytes)
+    fileprivate static let lzfsePool = DroneCompressionScratchPool(algorithm: COMPRESSION_LZFSE, outputCapacity: 256 * 1024)
+
     static func encode(_ data: Data) -> Data? {
         guard data.count >= 256, data.count <= DroneLimits.maxOutputChunkBytes else { return nil }
-        var destination = [UInt8](repeating: 0, count: data.count - 4)
-        let length = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            destination.withUnsafeMutableBufferPointer { output in
-                compression_encode_buffer(output.baseAddress!, output.count, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count, nil, COMPRESSION_LZ4)
+        return lz4Pool.withSlot { slot in
+            let maxEncoded = data.count - 4
+            let length = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
+                guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(slot.output, maxEncoded, src, raw.count, slot.scratch, COMPRESSION_LZ4)
             }
+            guard length > 0, length + 4 < data.count else { return nil }
+            var encoded = Data(capacity: length + 4)
+            DroneProtocolCodec.appendBE32(UInt32(data.count), to: &encoded)
+            encoded.append(slot.output, count: length)
+            return encoded
         }
-        guard length > 0, length + 4 < data.count else { return nil }
-        var encoded = Data(capacity: length + 4)
-        DroneProtocolCodec.appendBE32(UInt32(data.count), to: &encoded)
-        encoded.append(contentsOf: destination.prefix(length))
-        return encoded
     }
 
     static func decode(_ data: Data) throws -> Data {
@@ -984,23 +1014,25 @@ extension DroneProtocolCodec {
         return out
     }
 
-    private static func compressFileChunk(_ data: Data) -> Data? {
+    static func compressFileChunk(_ data: Data) -> Data? {
         guard (1024...256 * 1024).contains(data.count) else { return nil }
-        // Leave incompressible data raw, including when the length prefix would eat the savings.
-        var output = Data(count: data.count - 5)
-        let length = data.withUnsafeBytes { source in
-            output.withUnsafeMutableBytes { target -> Int in
-                guard let src = source.bindMemory(to: UInt8.self).baseAddress,
-                      let dst = target.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_encode_buffer(dst, target.count, src, source.count, nil, COMPRESSION_LZFSE)
+        // Leave incompressible data raw; for >= 16 KiB chunks, probe 4 KiB first (~35 us vs ~3.9 ms).
+        return DroneTerminalCompression.lzfsePool.withSlot { slot in
+            let maxEncoded = data.count - 5
+            let length = data.withUnsafeBytes { source -> Int in
+                guard let src = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                if source.count >= 16_384 {
+                    let probe = compression_encode_buffer(slot.output, 4_064, src, 4_096, slot.scratch, COMPRESSION_LZFSE)
+                    if probe == 0 || probe >= 4_064 { return 0 }
+                }
+                return compression_encode_buffer(slot.output, maxEncoded, src, source.count, slot.scratch, COMPRESSION_LZFSE)
             }
+            guard length > 0, length <= maxEncoded else { return nil }
+            return Data(bytes: slot.output, count: length)
         }
-        guard length > 0 else { return nil }
-        output.count = length
-        return output
     }
 
-    private static func decompressFileChunk(_ compressed: Data, count: Int) throws -> Data {
+    static func decompressFileChunk(_ compressed: Data, count: Int) throws -> Data {
         guard (1...256 * 1024).contains(count), compressed.suffix(4).elementsEqual("bvx$".utf8) else { throw DroneProtocolError.malformedMessage }
         var output = Data(count: count + 1)
         try compressed.withUnsafeBytes { source in
@@ -1322,34 +1354,24 @@ extension DroneEnvelope {
 }
 
 extension DroneProtocolCodec {
-    static func encodeExecOutput(_ envelope: DroneEnvelope, output: DroneExecOutputBody) -> Data? {
+    static func encodeExecOutput(_ envelope: DroneEnvelope, output: DroneExecOutputBody, compressTerminal: Bool = false) -> Data? {
         guard let sessionID = envelope.sessionID else { return nil }
-        var out = Data(capacity: 28 + output.data.count)
-        out.append(binaryFrameMagic)
-        out.append(BinaryKind.execOutput.rawValue)
-        out.append(output.stream.rawValue)
-        out.append(0)
-        appendUUID(sessionID.rawValue, to: &out)
-        appendBE64(output.sequence, to: &out)
-        out.append(output.data)
+        let compressed = compressTerminal ? DroneTerminalCompression.encode(output.data) : nil
+        let payload = compressed ?? output.data
+        var out = Data(capacity: 28 + payload.count)
+        out.append(contentsOf: [binaryFrameMagic, BinaryKind.execOutput.rawValue, output.stream.rawValue, compressed == nil ? 0 : 1])
+        appendUUID(sessionID.rawValue, to: &out); appendBE64(output.sequence, to: &out); out.append(payload)
         return out
     }
 
-    static func decodeExecOutput(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
-        guard reserved == 0, data.count > 28,
-              let stream = DroneExecStream(rawValue: flags)
+    static func decodeExecOutput(_ data: Data, flags: UInt8, reserved: UInt8, compressTerminal: Bool = false) throws -> DroneEnvelope {
+        guard reserved == 0 || (reserved == 1 && compressTerminal), data.count > 28,
+              let stream = DroneExecStream(rawValue: flags), data.count - 28 <= DroneLimits.maxOutputChunkBytes
         else { throw DroneProtocolError.malformedMessage }
-        let base = data.startIndex
-        let payloadCount = data.count - 28
-        guard payloadCount <= DroneLimits.maxOutputChunkBytes else { throw DroneProtocolError.malformedMessage }
-        let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 4))
-        let sequence = readBE64(data, at: base + 20)
-        let payload = Data(data[(base + 28)...])
-        return DroneEnvelope(
-            kind: .execOutput,
-            sessionID: sessionID,
-            body: .exec(.output(DroneExecOutputBody(sequence: sequence, stream: stream, data: payload)))
-        )
+        let base = data.startIndex, bytes = Data(data[(base + 28)...])
+        let payload = reserved == 1 ? try DroneTerminalCompression.decode(bytes) : bytes
+        return DroneEnvelope(kind: .execOutput, sessionID: DroneSessionID(rawValue: readUUID(data, at: base + 4)),
+                             body: .exec(.output(DroneExecOutputBody(sequence: readBE64(data, at: base + 20), stream: stream, data: payload))))
     }
 
     static func encodeExecInput(_ envelope: DroneEnvelope, input: DroneExecInputBody) -> Data? {
@@ -1440,10 +1462,7 @@ struct DroneIdempotencyLedger {
     let maximumEntries: Int
     let lifetime: TimeInterval
 
-    init(
-        maximumEntries: Int = DroneLimits.maxIdempotencyEntries,
-        lifetime: TimeInterval = DroneLimits.idempotencyLifetime
-    ) {
+    init(maximumEntries: Int = DroneLimits.maxIdempotencyEntries, lifetime: TimeInterval = DroneLimits.idempotencyLifetime) {
         self.maximumEntries = maximumEntries
         self.lifetime = lifetime
     }
@@ -1451,25 +1470,16 @@ struct DroneIdempotencyLedger {
     var count: Int { entries.count }
 
     mutating func response(for request: DroneEnvelope, now: TimeInterval) throws -> DroneEnvelope? {
-        guard request.kind == .create, let key = request.idempotencyKey,
-              let entry = entries[key]
-        else { return nil }
-        if now - entry.storedAt >= lifetime {
-            entries.removeValue(forKey: key)
-            return nil
-        }
+        guard request.kind == .create, let key = request.idempotencyKey, let entry = entries[key] else { return nil }
+        if now - entry.storedAt >= lifetime { entries.removeValue(forKey: key); return nil }
         guard entry.request == request else { throw DroneProtocolError.idempotencyConflict }
         return entry.response
     }
 
-    mutating func store(
-        request: DroneEnvelope,
-        response: DroneEnvelope,
-        now: TimeInterval
-    ) throws {
-        guard request.kind == .create, response.kind == .created,
-              let key = request.idempotencyKey
-        else { throw DroneProtocolError.malformedMessage }
+    mutating func store(request: DroneEnvelope, response: DroneEnvelope, now: TimeInterval) throws {
+        guard request.kind == .create, response.kind == .created, let key = request.idempotencyKey else {
+            throw DroneProtocolError.malformedMessage
+        }
         if let existing = try self.response(for: request, now: now) {
             guard existing == response else { throw DroneProtocolError.idempotencyConflict }
             return

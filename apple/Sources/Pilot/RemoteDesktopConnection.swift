@@ -84,6 +84,9 @@ enum VNCPreferences {
         defaults.set(enabled, forKey: autoConnectPrefix + id.uuidString)
     }
 
+    /// Whether to connect using RoyalVNCKit's High Performance settings
+    /// (display-link frame pacing and ZRLE-preferred encoding order) instead
+    /// of Standard VNC (event-driven rendering and default encodings).
     static func isHighPerformanceEnabled(id: UUID, defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: highPerformancePrefix + id.uuidString)
     }

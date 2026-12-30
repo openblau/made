@@ -306,20 +306,44 @@ final class CopilotStore {
 
     // MARK: - Incoming
 
-    private func apply(_ next: CopilotSync.State) {
+    private static let relativeAgeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        formatter.locale = .autoupdatingCurrent
+        return formatter
+    }()
+
+    private func apply(_ incoming: CopilotSync.State) {
         hasReceivedLiveState = true
         needsDeferredCacheLoad = false
         cacheLoadTask?.cancel()
         cacheLoadTask = nil
 
-        guard next != state else { return }
+        let resolved: CopilotSync.State
+        if incoming.delta != nil {
+            guard let merged = state.applying(incoming) else {
+                // Revision or session-log mismatch: ask Pilot for a full state.
+                link.sendCommand(.requestFullState)
+                return
+            }
+            resolved = merged
+        } else {
+            resolved = incoming
+        }
+
+        guard resolved != state else { return }
         let previousSelection = selectedWorkspaceID
         let hadSelection = selectedWorkspace != nil
-        state = next
+        state = resolved
         rebuildIndices()
         reconcileSelection()
         if hadSelection != (selectedWorkspace != nil) { sendSubscription() }
-        let cache = CopilotSync.State(workspaces: next.workspaces, sidebar: next.sidebar, jobs: next.jobs, cockpitWorkspaceID: next.cockpitWorkspaceID)
+        let cache = CopilotSync.State(
+            workspaces: resolved.workspaces,
+            sidebar: resolved.sidebar,
+            jobs: resolved.jobs,
+            cockpitWorkspaceID: resolved.cockpitWorkspaceID
+        )
         schedulePersist(cache)
         var delta: Change = .state
         if selectedWorkspaceID != previousSelection { delta.insert(.selection) }
@@ -327,9 +351,53 @@ final class CopilotStore {
     }
 
     private func apply(_ next: CopilotSync.Inspector) {
-        guard next != inspector else { return }
-        inspector = next
+        let merged = inspector?.applying(next) ?? CopilotSync.Inspector(
+            workspaceID: next.workspaceID,
+            repositoryName: next.repositoryName,
+            actions: next.actions,
+            tasks: next.tasks,
+            pullRequests: next.pullRequests,
+            sections: nil
+        )
+        let localized = Self.formattingLocalAges(in: merged)
+        guard localized != inspector else { return }
+        inspector = localized
         changed(.inspector)
+    }
+
+    /// Formats relative ages locally on iPad whenever Pilot sent raw `createdAt`
+    /// epochs, avoiding 30-second wire churn from Pilot.
+    private static func formattingLocalAges(in inspector: CopilotSync.Inspector) -> CopilotSync.Inspector {
+        guard inspector.tasks.rows.contains(where: { $0.createdAt != nil }) else { return inspector }
+        let now = Date()
+        let formattedRows = inspector.tasks.rows.map { issue -> CopilotSync.Issue in
+            guard let createdAt = issue.createdAt else { return issue }
+            let formatted = relativeAgeFormatter.localizedString(
+                for: Date(timeIntervalSince1970: createdAt),
+                relativeTo: now
+            )
+            return CopilotSync.Issue(
+                number: issue.number,
+                title: issue.title,
+                url: issue.url,
+                assignees: issue.assignees,
+                age: formatted,
+                createdAt: createdAt
+            )
+        }
+        return CopilotSync.Inspector(
+            workspaceID: inspector.workspaceID,
+            repositoryName: inspector.repositoryName,
+            actions: inspector.actions,
+            tasks: .init(
+                rows: formattedRows,
+                isLoading: inspector.tasks.isLoading,
+                hasLoaded: inspector.tasks.hasLoaded,
+                error: inspector.tasks.error
+            ),
+            pullRequests: inspector.pullRequests,
+            sections: nil
+        )
     }
 
     private func rebuildIndices() {

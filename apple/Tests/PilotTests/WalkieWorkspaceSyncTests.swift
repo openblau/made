@@ -115,6 +115,55 @@ struct WalkieWorkspaceSyncTests {
         }
     }
 
+    @Test("Single-pane Walkie detail extraction scrapes only the focused pane and emits minimal pane deltas (#556)")
+    func singlePaneFocusedExtractionAndDelta() throws {
+        try withStore { _, workspaces, _ in
+            let workspace = workspaces[0]
+            let extraTerminals = (1...5).map { Pane(kind: .terminal, sortOrder: $0) }
+            workspace.panes.append(contentsOf: extraTerminals)
+            let focusedPane = extraTerminals[2]
+
+            var scrapedPaneIDs: [UUID] = []
+            let capture = WalkiePaneSnapshotBuilder.captureForDetail(
+                for: workspace,
+                focusedPaneID: focusedPane.id,
+                terminalContents: { pane in
+                    scrapedPaneIDs.append(pane.id)
+                    return "\u{1B}[31mfocused output\u{1B}[0m"
+                }
+            )
+            #expect(scrapedPaneIDs == [focusedPane.id], "non-focused terminal panes must never be scraped")
+
+            let snapshot = WalkiePaneSnapshotBuilder.materialize(capture)
+            #expect(snapshot.panes.count == workspace.panes.count)
+            for pane in snapshot.panes {
+                if pane.id == focusedPane.id {
+                    #expect(pane.terminalText == "focused output")
+                } else {
+                    #expect(pane.terminalText == nil)
+                }
+            }
+
+            // Unchanged snapshot emits nothing.
+            #expect(WalkiePaneSnapshotBuilder.diffDetailSnapshot(from: snapshot, to: snapshot, force: false) == nil)
+
+            // Updating only the focused pane emits a single-pane delta instead of all 6 panes.
+            let nextCapture = WalkiePaneSnapshotBuilder.captureForDetail(
+                for: workspace,
+                focusedPaneID: focusedPane.id,
+                terminalContents: { _ in "second line" }
+            )
+            let nextSnapshot = WalkiePaneSnapshotBuilder.materialize(nextCapture)
+            let delta = try #require(
+                WalkiePaneSnapshotBuilder.diffDetailSnapshot(from: snapshot, to: nextSnapshot, force: false)
+            )
+            #expect(delta.isDelta == true)
+            #expect(delta.panes.count == 1)
+            #expect(delta.panes.first?.id == focusedPane.id)
+            #expect(delta.panes.first?.terminalText == "second line")
+        }
+    }
+
     private func withStore(
         includeConnections: Bool = true,
         _ body: (WorkspaceStore, [Workspace], [RemoteDesktopConnection]) throws -> Void

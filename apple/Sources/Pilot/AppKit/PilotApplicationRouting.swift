@@ -1,4 +1,21 @@
 import AppKit
+import Observation
+
+/// Tracks the last Walkie `WorkspaceState` fields sent by Pilot so subsequent
+/// updates transmit only changed optional dashboard/run slices.
+struct WalkieBroadcastSnapshot {
+    var summaries: [WorkspaceSummary]?
+    var selectedID: UUID?
+    var runs: [BuildWorkflowRun]?
+    var dashboard: DashboardSnapshotEnvelope?
+
+    mutating func reset() {
+        summaries = nil
+        selectedID = nil
+        runs = nil
+        dashboard = nil
+    }
+}
 
 @MainActor
 extension PilotApp {
@@ -237,12 +254,39 @@ extension PilotApp {
         didSetupSync = true
 
         secureIdentity.send = { [weak self] in self?.syncService.send($0) }
+        dashboardPublisher.onAnyFamilyChanged = { [weak self] in
+            self?.scheduleWalkieStateSync()
+        }
+        syncService.onConnectedChange = { [weak self] connected in
+            guard let self else { return }
+            if connected {
+                self.handleWalkieConnected()
+            } else {
+                self.handleWalkieDisconnected()
+            }
+        }
         syncService.onReceive = { [weak self] (message: SyncMessage) in
             guard let self else { return }
             switch message {
             case .mouseMove(let m):
                 // 125 Hz trackpad events never affect status chrome; skip presentation refreshes.
                 MouseBridge.shared.move(dx: m.dx, dy: m.dy)
+                return
+            case .mouseScroll(let scroll):
+                guard scroll.dx.isFinite, scroll.dy.isFinite else { return }
+                let dy = Int32(clamping: Int(scroll.dy.rounded()))
+                let dx = Int32(clamping: Int(scroll.dx.rounded()))
+                if dy != 0 || dx != 0 {
+                    let event = CGEvent(
+                        scrollWheelEvent2Source: nil,
+                        units: .pixel,
+                        wheelCount: 2,
+                        wheel1: dy,
+                        wheel2: dx,
+                        wheel3: 0
+                    )
+                    event?.post(tap: .cghidEventTap)
+                }
                 return
             case .mouseClick:
                 MouseBridge.shared.click()
@@ -253,6 +297,9 @@ extension PilotApp {
             case .selectTab(let sel):
                 if sel.workspaceID == WorkspaceStore.remoteDesktopWorkspaceID {
                     _ = store.selectRemoteDesktopTab(sel.tabID)
+                    if observedWalkieWorkspaceID == sel.workspaceID {
+                        observedWalkieFocusedPaneID = sel.tabID
+                    }
                     publishWalkieDetailIfNeeded(force: true)
                     return
                 }
@@ -261,6 +308,9 @@ extension PilotApp {
                 if let workspace = store.workspaces.first(where: { $0.id == sel.workspaceID }),
                    workspace.panes.contains(where: { $0.id == sel.tabID }) {
                     workspace.selectedPaneID = sel.tabID
+                    if observedWalkieWorkspaceID == sel.workspaceID {
+                        observedWalkieFocusedPaneID = sel.tabID
+                    }
                     // Ghostty focus is a no-op for browser/device panes.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                         guard let self else { return }
@@ -271,9 +321,16 @@ extension PilotApp {
                 }
                 publishWalkieDetailIfNeeded(force: true)
             case .observeWorkspace(let request):
+                let workspaceChanged = observedWalkieWorkspaceID != request.workspaceID
                 observedWalkieWorkspaceID = request.workspaceID
-                lastWalkieDetailSnapshot = nil
-                publishWalkieDetailIfNeeded(force: true)
+                observedWalkieFocusedPaneID = request.focusedPaneID
+                if workspaceChanged {
+                    lastWalkieDetailSnapshot = nil
+                }
+                updateWalkieDetailTimer()
+                if request.workspaceID != nil {
+                    publishWalkieDetailIfNeeded(force: workspaceChanged || lastWalkieDetailSnapshot == nil)
+                }
                 return
             case .droneAction(let action):
                 if companionsEnabled { handleCompanionDroneAction(action) }
@@ -312,65 +369,175 @@ extension PilotApp {
             self.refreshPresentations()
         }
         syncService.start()
-
-        // Re-broadcast workspace state only when it actually changed; the 1s
-        // tick otherwise encoded + sent an identical payload to Walkie every
-        // second for the whole session. Reset on disconnect so a reconnecting
-        // peer always gets a fresh snapshot.
-        @MainActor final class LastBroadcast {
-            var summaries: [WorkspaceSummary]?
-            var selectedID: UUID?
-            var runs: [BuildWorkflowRun]?
-            var dashboard: DashboardSnapshotEnvelope?
+        if syncService.isConnected {
+            handleWalkieConnected()
         }
-        let lastBroadcast = LastBroadcast()
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+    }
+
+    func handleWalkieConnected() {
+        guard syncTimer == nil else { return }
+        walkieLastBroadcast.reset()
+        walkieSyncObservationGeneration &+= 1
+        walkieSyncDebounceTask?.cancel()
+        walkieSyncDebounceTask = nil
+        // Push the initial WorkspaceState immediately on connect (no 1 s wait).
+        publishWalkieStateIfNeeded(forceFull: true)
+        startWalkieSafetyTimerIfNeeded()
+        updateWalkieDetailTimer()
+    }
+
+    func handleWalkieDisconnected() {
+        walkieSyncObservationGeneration &+= 1
+        walkieSyncDebounceTask?.cancel()
+        walkieSyncDebounceTask = nil
+        syncTimer?.invalidate()
+        syncTimer = nil
+        walkieLastBroadcast.reset()
+        observedWalkieWorkspaceID = nil
+        observedWalkieFocusedPaneID = nil
+        lastWalkieDetailSnapshot = nil
+        walkieDetailGeneration &+= 1
+        walkieDetailTask?.cancel()
+        walkieDetailTask = nil
+        walkieDetailTimer?.invalidate()
+        walkieDetailTimer = nil
+    }
+
+    private func startWalkieSafetyTimerIfNeeded() {
+        guard syncTimer == nil else { return }
+        // Slow 15 s safety reconcile for non-observable process/pane status;
+        // normal mutations are driven by `withObservationTracking` + 180 ms debounce.
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard syncService.isConnected else {
-                    lastBroadcast.summaries = nil
-                    lastBroadcast.selectedID = nil
-                    lastBroadcast.runs = nil
-                    lastBroadcast.dashboard = nil
-                    observedWalkieWorkspaceID = nil
-                    lastWalkieDetailSnapshot = nil
-                    return
+                guard let self, self.syncService.isConnected else { return }
+                self.publishWalkieStateIfNeeded(forceFull: false)
+            }
+        }
+    }
+
+    private func scheduleWalkieStateSync() {
+        guard syncService.isConnected, walkieSyncDebounceTask == nil else { return }
+        let generation = walkieSyncObservationGeneration
+        walkieSyncDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self, !Task.isCancelled,
+                  self.syncService.isConnected,
+                  self.walkieSyncObservationGeneration == generation else { return }
+            self.walkieSyncDebounceTask = nil
+            self.publishWalkieStateIfNeeded(forceFull: false)
+        }
+    }
+
+    private func publishWalkieStateIfNeeded(forceFull: Bool) {
+        guard syncService.isConnected else { return }
+        let generation = walkieSyncObservationGeneration
+        var summaries: [WorkspaceSummary] = []
+        var selectedID: UUID?
+        var runs: [BuildWorkflowRun] = []
+
+        withObservationTracking {
+            summaries = store.syncSummaries
+            selectedID = store.selectedSyncWorkspaceID
+            runs = actionWatcher.recentRuns
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.syncService.isConnected,
+                      self.walkieSyncObservationGeneration == generation else { return }
+                self.scheduleWalkieStateSync()
+                if self.observedWalkieWorkspaceID != nil {
+                    self.publishWalkieDetailIfNeeded(force: false)
                 }
-                let summaries = store.syncSummaries
-                let selectedID = store.selectedSyncWorkspaceID
-                let runs = actionWatcher.recentRuns
-                let dashboard = dashboardPublisher.envelope
-                if summaries != lastBroadcast.summaries
-                    || selectedID != lastBroadcast.selectedID
-                    || runs != lastBroadcast.runs
-                    || dashboard != lastBroadcast.dashboard {
-                    lastBroadcast.summaries = summaries
-                    lastBroadcast.selectedID = selectedID
-                    lastBroadcast.runs = runs
-                    lastBroadcast.dashboard = dashboard
-                    let state = WorkspaceState(
-                        workspaces: summaries,
-                        selectedWorkspaceID: selectedID,
-                        workflowRuns: runs,
-                        actionsDashboard: dashboard.actions,
-                        usageDashboard: dashboard.usage,
-                        runnersDashboard: dashboard.runners,
-                        dronesDashboard: dashboard.drones
-                    )
-                    syncService.send(.workspaceState(state))
-                }
-                publishWalkieDetailIfNeeded(force: false)
+            }
+        }
+
+        let dashboard = dashboardPublisher.envelope
+        let summariesChanged = forceFull || summaries != walkieLastBroadcast.summaries
+        let selectionChanged = forceFull || selectedID != walkieLastBroadcast.selectedID
+        let runsChanged = forceFull || runs != walkieLastBroadcast.runs
+        let actionsChanged = forceFull || dashboard.actions != walkieLastBroadcast.dashboard?.actions
+        let usageChanged = forceFull || dashboard.usage != walkieLastBroadcast.dashboard?.usage
+        let runnersChanged = forceFull || dashboard.runners != walkieLastBroadcast.dashboard?.runners
+        let dronesChanged = forceFull || dashboard.drones != walkieLastBroadcast.dashboard?.drones
+
+        guard summariesChanged || selectionChanged || runsChanged
+            || actionsChanged || usageChanged || runnersChanged || dronesChanged else { return }
+
+        walkieLastBroadcast.summaries = summaries
+        walkieLastBroadcast.selectedID = selectedID
+        walkieLastBroadcast.runs = runs
+        walkieLastBroadcast.dashboard = dashboard
+
+        let state = WorkspaceState(
+            workspaces: summaries,
+            selectedWorkspaceID: selectedID,
+            workflowRuns: runsChanged ? runs : nil,
+            actionsDashboard: actionsChanged ? dashboard.actions : nil,
+            usageDashboard: usageChanged ? dashboard.usage : nil,
+            runnersDashboard: runnersChanged ? dashboard.runners : nil,
+            dronesDashboard: dronesChanged ? dashboard.drones : nil
+        )
+        syncService.send(.workspaceState(state))
+    }
+
+    private func updateWalkieDetailTimer() {
+        guard syncService.isConnected, observedWalkieWorkspaceID != nil else {
+            walkieDetailGeneration &+= 1
+            walkieDetailTask?.cancel()
+            walkieDetailTask = nil
+            walkieDetailTimer?.invalidate()
+            walkieDetailTimer = nil
+            return
+        }
+        guard walkieDetailTimer == nil else { return }
+        // Poll ONLY while Walkie is actively viewing a workspace detail screen,
+        // scraping only the single focused pane and sanitizing off `@MainActor`.
+        walkieDetailTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.publishWalkieDetailIfNeeded(force: false)
             }
         }
     }
 
     func publishWalkieDetailIfNeeded(force: Bool) {
         guard syncService.isConnected,
-              let workspaceID = observedWalkieWorkspaceID,
-              let snapshot = store.walkieDetailSnapshot(for: workspaceID) else { return }
-        guard force || snapshot != lastWalkieDetailSnapshot else { return }
+              let workspaceID = observedWalkieWorkspaceID else { return }
+        if workspaceID == WorkspaceStore.remoteDesktopWorkspaceID {
+            guard let snapshot = store.walkieDetailSnapshot(
+                for: workspaceID,
+                focusedPaneID: observedWalkieFocusedPaneID
+            ) else { return }
+            deliverWalkieDetail(snapshot, force: force)
+            return
+        }
+        guard let capture = store.captureWalkieDetail(
+            for: workspaceID,
+            focusedPaneID: observedWalkieFocusedPaneID
+        ) else { return }
+
+        walkieDetailGeneration &+= 1
+        let generation = walkieDetailGeneration
+        walkieDetailTask?.cancel()
+        walkieDetailTask = Task { @MainActor [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                WalkiePaneSnapshotBuilder.materialize(capture)
+            }.value
+            guard let self, !Task.isCancelled,
+                  self.walkieDetailGeneration == generation,
+                  self.syncService.isConnected,
+                  self.observedWalkieWorkspaceID == workspaceID else { return }
+            self.walkieDetailTask = nil
+            self.deliverWalkieDetail(snapshot, force: force)
+        }
+    }
+
+    private func deliverWalkieDetail(_ snapshot: WorkspaceDetailSnapshot, force: Bool) {
+        guard let outbound = WalkiePaneSnapshotBuilder.diffDetailSnapshot(
+            from: lastWalkieDetailSnapshot,
+            to: snapshot,
+            force: force
+        ) else { return }
         lastWalkieDetailSnapshot = snapshot
-        syncService.send(.workspaceDetail(snapshot))
+        syncService.send(.workspaceDetail(outbound))
     }
 
     func openDashboard(_ url: URL) {

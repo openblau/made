@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import os
 
 struct DroneBonjourMetadata: Equatable, Sendable {
     static let maxFieldBytes = 64
@@ -647,8 +648,14 @@ enum DroneTailscalePathProbe {
     private static let tailscaleIPv4Prefix: UInt32 = 0x6440_0000
     private static let tailscaleIPv4Mask: UInt32 = 0xFFC0_0000
     private static let tailscaleIPv6Prefix: [UInt8] = [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]
-    private static let maxStatusBytes = 512 * 1_024
-    private static let cacheTTL: TimeInterval = 15
+    static let maxStatusBytes = 512 * 1_024
+    private static let maxLocalAPIHeaderBytes = 16 * 1_024
+    static let cacheTTL: TimeInterval = 15
+    static let maxStaleCacheAge: TimeInterval = 300
+    static let localAPISocketPaths = [
+        "/var/run/tailscaled.socket",
+        "/run/tailscale/tailscaled.sock",
+    ]
 
     private struct StatusDocument: Decodable {
         let backendState: String?
@@ -721,58 +728,261 @@ enum DroneTailscalePathProbe {
         return nil
     }
 
-    /// Runs a read-only local `tailscale status --json` check off `@MainActor` (macOS only),
-    /// with a short in-memory cache and strict size/time bounds.
+    /// Lock-protected stale-while-revalidate status cache. `readNonBlockingAndRefreshIfNeeded()`
+    /// ALWAYS returns immediately in O(1) without waiting on network I/O or subprocess spawns,
+    /// coalescing asynchronous background refreshes onto a low-priority utility queue.
+    final class StatusCache: @unchecked Sendable {
+        private struct State {
+            var fetchedAt: Date?
+            var cachedData: Data?
+            var refreshInFlight = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        private let ttl: TimeInterval
+        private let maxStaleAge: TimeInterval
+        private let queue: DispatchQueue
+        private let now: @Sendable () -> Date
+        private let fetcher: @Sendable () -> Data?
+
+        init(
+            ttl: TimeInterval = DroneTailscalePathProbe.cacheTTL,
+            maxStaleAge: TimeInterval = DroneTailscalePathProbe.maxStaleCacheAge,
+            queue: DispatchQueue = DispatchQueue(label: "app.blau.drone.tailscale-probe", qos: .utility),
+            now: @escaping @Sendable () -> Date = Date.init,
+            fetcher: @escaping @Sendable () -> Data?
+        ) {
+            self.ttl = max(0, ttl)
+            self.maxStaleAge = max(self.ttl, maxStaleAge)
+            self.queue = queue
+            self.now = now
+            self.fetcher = fetcher
+        }
+
+        func readNonBlockingAndRefreshIfNeeded() -> Data? {
+            let currentTime = now()
+            let decision = state.withLock { current -> (data: Data?, triggerRefresh: Bool) in
+                let age = current.fetchedAt.map { currentTime.timeIntervalSince($0) }
+                let isFresh = age.map { $0 >= 0 && $0 < ttl } ?? false
+                let isUsable = age.map { $0 >= 0 && $0 < maxStaleAge } ?? false
+                let trigger = !isFresh && !current.refreshInFlight
+                if trigger {
+                    current.refreshInFlight = true
+                }
+                return (isUsable ? current.cachedData : nil, trigger)
+            }
+            if decision.triggerRefresh {
+                scheduleBackgroundRefresh()
+            }
+            return decision.data
+        }
+
+        func warmAsync() {
+            _ = readNonBlockingAndRefreshIfNeeded()
+        }
+
+        func seed(_ data: Data?, fetchedAt: Date? = nil) {
+            let timestamp = fetchedAt ?? now()
+            state.withLock { current in
+                current.cachedData = data
+                current.fetchedAt = timestamp
+            }
+        }
+
+        func lookupHint(forRemoteIP remoteIP: String) -> DroneTailscalePathHint? {
+            guard DroneTailscalePathProbe.isOverlayCandidateIP(remoteIP) else { return nil }
+            guard let statusData = readNonBlockingAndRefreshIfNeeded() else { return nil }
+            return DroneTailscalePathProbe.parseStatusJSON(statusData, matchingRemoteIP: remoteIP)
+        }
+
+        private func scheduleBackgroundRefresh() {
+            queue.async { [self] in
+                let fresh = fetcher()
+                let completedAt = now()
+                state.withLock { current in
+                    current.cachedData = fresh
+                    current.fetchedAt = completedAt
+                    current.refreshInFlight = false
+                }
+            }
+        }
+    }
+
+    /// Parses a bounded HTTP/1.1 response from Tailscale's LocalAPI Unix socket
+    /// (`GET /localapi/v0/status`), supporting both plain and chunked transfer encodings.
+    static func decodeLocalAPIHTTPResponse(_ raw: Data) -> Data? {
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let split = raw.range(of: separator) else { return nil }
+        let headerData = raw[raw.startIndex ..< split.lowerBound]
+        guard !headerData.isEmpty, headerData.count <= maxLocalAPIHeaderBytes,
+              let headerText = String(data: headerData, encoding: .utf8)
+        else { return nil }
+        let headerLines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = headerLines.first,
+              statusLine.hasPrefix("HTTP/1.1 200") || statusLine.hasPrefix("HTTP/1.0 200")
+        else { return nil }
+
+        let isChunked = headerLines.dropFirst().contains { line in
+            let lowered = line.lowercased()
+            return lowered.hasPrefix("transfer-encoding:") && lowered.contains("chunked")
+        }
+        let bodySlice = raw[split.upperBound ..< raw.endIndex]
+        if isChunked {
+            return decodeChunkedBody(Data(bodySlice), maxBytes: maxStatusBytes)
+        }
+        guard !bodySlice.isEmpty, bodySlice.count <= maxStatusBytes else { return nil }
+        return Data(bodySlice)
+    }
+
+    private static func decodeChunkedBody(_ body: Data, maxBytes: Int) -> Data? {
+        var decoded = Data()
+        var cursor = body.startIndex
+        let crlf = Data([0x0D, 0x0A])
+        while cursor < body.endIndex {
+            guard let lineEnd = body.range(of: crlf, in: cursor ..< body.endIndex) else { return nil }
+            let sizeLineData = body[cursor ..< lineEnd.lowerBound]
+            guard let rawSizeLine = String(data: sizeLineData, encoding: .ascii) else { return nil }
+            let sizeToken = rawSizeLine.split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard !sizeToken.isEmpty, sizeToken.count <= 8,
+                  let chunkSize = Int(sizeToken, radix: 16), chunkSize >= 0
+            else { return nil }
+            cursor = lineEnd.upperBound
+            if chunkSize == 0 {
+                return decoded.isEmpty ? nil : decoded
+            }
+            guard chunkSize <= maxBytes - decoded.count,
+                  let chunkEnd = body.index(cursor, offsetBy: chunkSize, limitedBy: body.endIndex)
+            else { return nil }
+            decoded.append(body[cursor ..< chunkEnd])
+            cursor = chunkEnd
+            guard let trailingEnd = body.index(cursor, offsetBy: 2, limitedBy: body.endIndex),
+                  body[cursor ..< trailingEnd] == crlf
+            else { return nil }
+            cursor = trailingEnd
+        }
+        return nil
+    }
+
+    /// Returns the cached Tailscale direct-vs-DERP hint immediately without blocking
+    /// the handshake critical path, refreshing asynchronously in the background when stale.
     static func lookupHint(forRemoteIP remoteIP: String) -> DroneTailscalePathHint? {
         guard isOverlayCandidateIP(remoteIP) else { return nil }
         #if os(macOS)
-        guard let statusData = cachedStatusJSON() else { return nil }
-        return parseStatusJSON(statusData, matchingRemoteIP: remoteIP)
+        return cache.lookupHint(forRemoteIP: remoteIP)
         #else
         return nil
         #endif
     }
 
-    #if os(macOS)
-    private final class StatusCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var fetchedAt: Date?
-        private var cachedData: Data?
-
-        func readOrFetch(ttl: TimeInterval, fetch: () -> Data?) -> Data? {
-            let now = Date()
-            let hit = lock.withLock { () -> (hit: Bool, data: Data?) in
-                guard let fetchedAt, now.timeIntervalSince(fetchedAt) < ttl else {
-                    return (false, nil)
-                }
-                return (true, cachedData)
-            }
-            if hit.hit {
-                return hit.data
-            }
-            let fresh = fetch()
-            lock.withLock {
-                fetchedAt = now
-                cachedData = fresh
-            }
-            return fresh
-        }
+    /// Triggers a non-blocking background refresh of local Tailscale peer state.
+    static func warmCacheAsync() {
+        #if os(macOS)
+        cache.warmAsync()
+        #endif
     }
 
-    private static let cache = StatusCache()
+    #if os(macOS)
+    private static let cache = StatusCache(fetcher: { fetchStatusJSON() })
     private static let trustedBinaryPaths = [
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
     ]
 
-    private static func cachedStatusJSON() -> Data? {
-        cache.readOrFetch(ttl: cacheTTL) {
-            fetchStatusJSON()
+    /// Queries Tailscale's local Unix socket (`GET /localapi/v0/status`) directly
+    /// with strict timeout and byte caps, avoiding subprocess spawns whenever accessible.
+    static func fetchStatusFromLocalAPISocket(
+        path: String,
+        timeoutMilliseconds: Int = 250
+    ) -> Data? {
+        guard !path.isEmpty else { return nil }
+        var info = stat()
+        guard stat(path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFSOCK
+        else { return nil }
+
+        var addr = sockaddr_un()
+        let pathBytes = Array(path.utf8)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < maxPathLen else { return nil }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { dest in
+            for (index, byte) in pathBytes.enumerated() {
+                dest[index] = byte
+            }
+            dest[pathBytes.count] = 0
         }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        let clampedMs = max(20, min(timeoutMilliseconds, 2_000))
+        var timeout = timeval(
+            tv_sec: clampedMs / 1_000,
+            tv_usec: __darwin_suseconds_t((clampedMs % 1_000) * 1_000)
+        )
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        let request = Data("GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n".utf8)
+        let wroteAll = request.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0, errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard wroteAll else { return nil }
+
+        let maxRawBytes = maxStatusBytes + maxLocalAPIHeaderBytes
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1_024)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                guard response.count + n <= maxRawBytes else { return nil }
+                response.append(contentsOf: buffer.prefix(n))
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return decodeLocalAPIHTTPResponse(response)
     }
 
     private static func fetchStatusJSON() -> Data? {
+        for socketPath in localAPISocketPaths where Darwin.access(socketPath, R_OK | W_OK) == 0 {
+            if let data = fetchStatusFromLocalAPISocket(path: socketPath) {
+                return data
+            }
+        }
+        return fetchStatusJSONViaCLI()
+    }
+
+    private static func fetchStatusJSONViaCLI() -> Data? {
         guard let binaryPath = trustedBinaryPaths.first(where: {
             Darwin.access($0, X_OK) == 0
         }) else { return nil }

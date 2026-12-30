@@ -4,6 +4,40 @@ import Foundation
 extension PilotFleetCoordinator {
     private static let maxCopyFiles = 4_096
     private static let maxCopyTotalBytes: Int64 = 2 * 1024 * 1024 * 1024
+    nonisolated static let maxConcurrentFileCopies = 4
+
+    private final class CopyProgressTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private let totalBytes: Int64
+        private let totalInt: Int
+        private let report: @Sendable (Int, Int) -> Void
+        private var completedBytes: Int64 = 0
+        private var inFlightBytes: [Int: Int64] = [:]
+
+        init(totalBytes: Int64, totalInt: Int, report: @escaping @Sendable (Int, Int) -> Void) {
+            self.totalBytes = totalBytes
+            self.totalInt = totalInt
+            self.report = report
+        }
+
+        func update(fileIndex: Int, sent: Int, limit: Int64) {
+            let current: Int64 = lock.withLock {
+                inFlightBytes[fileIndex] = min(max(0, Int64(sent)), limit)
+                return completedBytes + inFlightBytes.values.reduce(Int64(0), +)
+            }
+            report(Int(min(Int64(Int.max), current)), totalInt)
+        }
+
+        func complete(fileIndex: Int, bytes: Int64) -> Int64 {
+            let current: Int64 = lock.withLock {
+                inFlightBytes.removeValue(forKey: fileIndex)
+                completedBytes += bytes
+                return completedBytes + inFlightBytes.values.reduce(Int64(0), +)
+            }
+            report(Int(min(Int64(Int.max), current)), totalInt)
+            return current
+        }
+    }
 
     private struct LocalEntry: Sendable {
         let url: URL
@@ -144,20 +178,37 @@ extension PilotFleetCoordinator {
             }
             if sourceIsDir {
                 let rootPath = try await client.createWorkspaceDirectory(targetBase, workspace: workspace)
-                for entry in entries {
+                for entry in entries where entry.isDirectory {
                     try Task.checkCancellation()
                     let remoteDest = Self.joinRemote(targetBase, entry.relativePath)
-                    if entry.isDirectory {
-                        _ = try await client.createWorkspaceDirectory(remoteDest, workspace: workspace)
-                    } else {
-                        let baseCompleted = completedBytes
-                        _ = try await client.uploadWorkspaceFile(entry.url, to: remoteDest, workspace: workspace) { sent, _ in
-                            report(Int(min(Int64(Int.max), baseCompleted + Int64(sent))), totalInt)
+                    _ = try await client.createWorkspaceDirectory(remoteDest, workspace: workspace)
+                }
+                let fileEntries = entries.filter { !$0.isDirectory }
+                let tracker = CopyProgressTracker(totalBytes: totalBytes, totalInt: totalInt, report: report)
+                try await withThrowingTaskGroup(of: (Int, Int64).self) { group in
+                    var nextIndex = 0
+                    func enqueueNext() {
+                        guard nextIndex < fileEntries.count else { return }
+                        let index = nextIndex
+                        let entry = fileEntries[index]
+                        nextIndex += 1
+                        let remoteDest = Self.joinRemote(targetBase, entry.relativePath)
+                        group.addTask {
+                            try Task.checkCancellation()
+                            _ = try await client.uploadWorkspaceFile(entry.url, to: remoteDest, workspace: workspace) { sent, _ in
+                                tracker.update(fileIndex: index, sent: sent, limit: entry.bytes)
+                            }
+                            return (index, entry.bytes)
                         }
-                        completedBytes += entry.bytes
+                    }
+                    for _ in 0 ..< min(Self.maxConcurrentFileCopies, fileEntries.count) { enqueueNext() }
+                    while let (index, bytes) = try await group.next() {
+                        completedBytes = tracker.complete(fileIndex: index, bytes: bytes)
                         await emitProgress(completedBytes)
+                        enqueueNext()
                     }
                 }
+                if fileEntries.isEmpty { await emitProgress(totalBytes) }
                 return rootPath
             }
             let published = try await client.uploadWorkspaceFile(sourceURL, to: targetBase, workspace: workspace) { sent, _ in
@@ -273,22 +324,39 @@ extension PilotFleetCoordinator {
             }
             if remoteInfo.isDirectory {
                 try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                for entry in entries {
+                for entry in entries where entry.isDirectory {
                     try Task.checkCancellation()
                     let localDest = targetURL.appendingPathComponent(entry.relativePath)
-                    if entry.isDirectory {
-                        try FileManager.default.createDirectory(at: localDest, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                    } else {
-                        let baseCompleted = completedBytes
-                        _ = try await client.downloadWorkspaceFile(
-                            entry.remotePath, to: localDest, workspace: workspace, expectedBytes: entry.bytes
-                        ) { sent, _ in
-                            report(Int(min(Int64(Int.max), baseCompleted + Int64(sent))), totalInt)
+                    try FileManager.default.createDirectory(at: localDest, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                }
+                let fileEntries = entries.filter { !$0.isDirectory }
+                let tracker = CopyProgressTracker(totalBytes: totalBytes, totalInt: totalInt, report: report)
+                try await withThrowingTaskGroup(of: (Int, Int64).self) { group in
+                    var nextIndex = 0
+                    func enqueueNext() {
+                        guard nextIndex < fileEntries.count else { return }
+                        let index = nextIndex
+                        let entry = fileEntries[index]
+                        nextIndex += 1
+                        let localDest = targetURL.appendingPathComponent(entry.relativePath)
+                        group.addTask {
+                            try Task.checkCancellation()
+                            _ = try await client.downloadWorkspaceFile(
+                                entry.remotePath, to: localDest, workspace: workspace, expectedBytes: entry.bytes
+                            ) { sent, _ in
+                                tracker.update(fileIndex: index, sent: sent, limit: entry.bytes)
+                            }
+                            return (index, entry.bytes)
                         }
-                        completedBytes += entry.bytes
+                    }
+                    for _ in 0 ..< min(Self.maxConcurrentFileCopies, fileEntries.count) { enqueueNext() }
+                    while let (index, bytes) = try await group.next() {
+                        completedBytes = tracker.complete(fileIndex: index, bytes: bytes)
                         await emitProgress(completedBytes)
+                        enqueueNext()
                     }
                 }
+                if fileEntries.isEmpty { await emitProgress(totalBytes) }
             } else {
                 _ = try await client.downloadWorkspaceFile(
                     cleanRemote, to: targetURL, workspace: workspace, expectedBytes: remoteInfo.bytes
