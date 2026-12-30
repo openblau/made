@@ -193,8 +193,11 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
             row.insertArrangedSubview(badge, at: row.arrangedSubviews.count - 1)
             agentBadge = badge
         }
+        // A chat names its agent at the other end, so it needs no icon.
+        let isChat = pane.kind == .agentChat && !pane.isChoosingMode
         agentBadge?.isHidden = pane.kind != .agentChat
-        title.font = PilotTypography.font(size: 12)
+        icon.isHidden = isChat
+        title.font = PilotTypography.font(size: 12, weight: isChat ? .semibold : .regular)
         status.font = PilotTypography.font(size: 10)
         title.stringValue = pane.tabTitle
         droneBadge.bind(id: droneID, name: drone, folder: pane.currentDirectory)

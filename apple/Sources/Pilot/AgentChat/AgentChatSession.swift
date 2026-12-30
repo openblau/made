@@ -420,6 +420,32 @@ final class AgentChatSession {
         }
     }
 
+    /// Only the final, unanswered message of a successful live turn may
+    /// become a form. A plan can trail the message in the transcript.
+    var questionCandidate: AgentChatItem? {
+        guard phase == .ready, lastStopReason == "end_turn", !transcript.isReplaying else { return nil }
+        for item in transcript.items.reversed() {
+            if case .plan = item.content { continue }
+            guard case .assistant = item.content, !item.isReplayed else { return nil }
+            return item
+        }
+        return nil
+    }
+
+    var canSendAnswers: Bool {
+        phase == .ready && !isChangingModel && !isImportingAttachments && !isPreparingPrompt && pendingPermission == nil
+    }
+
+    /// The form is independent of the composer. Never attach a file queued
+    /// there or discard text the user is still drafting.
+    /// False when the turn can't start, so the form stays open.
+    func sendAnswers(_ text: String, for set: AgentQuestionSet) -> Bool {
+        guard canSendAnswers, connection != nil, rootSessionID != nil, let item = questionCandidate, item.key == set.key,
+              item.revision == set.revision, !text.isEmpty else { return false }
+        submit(text: text, media: [], blocks: [], fromComposer: false)
+        return true
+    }
+
     func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend, connection != nil, rootSessionID != nil else { return }

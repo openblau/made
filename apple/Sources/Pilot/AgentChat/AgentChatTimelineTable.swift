@@ -3,8 +3,7 @@ import AppKit
 /// Geometry every timeline row shares.
 enum AgentChatTimelineLayout {
     /// How far row content (prose, cards, bubbles) sits in from the table's
-    /// edges. The pane overhangs the composer by this much so row content
-    /// lines up with the composer card.
+    /// edges, which leaves room for the cursor's focus ring.
     static let rowInset: CGFloat = 8
 }
 
@@ -48,6 +47,13 @@ final class AgentChatTimelineTableView: NSTableView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    /// A table withholds the first click from a text field in a row that isn't
+    /// selected, and this one never selects rows.
+    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+        if let field = responder as? NSTextField, field.isEditable { return true }
+        return super.validateProposedFirstResponder(responder, for: event)
+    }
 
     override func keyDown(with event: NSEvent) {
         if let key = AgentChatTimelineKey(event), onKey(key) { return }
@@ -125,6 +131,8 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     let tableView: AgentChatTimelineTableView
     /// The pane's callbacks; disclosure callbacks are handled here.
     var actions = AgentChatRowActions()
+    /// The forms behind `.questions` rows, by message key. The pane owns them.
+    var questionForms: [String: AgentQuestionFormView] = [:]
     /// A step key's raw input (verbs read commands, paths, and patterns from it).
     var stepInput: (String) -> JSONValue? = { _ in nil }
     /// The verb of the step an approval record asked about.
@@ -137,7 +145,12 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     var sendAgainNoticeKey: String? {
         didSet { if oldValue != sendAgainNoticeKey { refresh(ids: [oldValue, sendAgainNoticeKey]) } }
     }
-    /// Captions beneath user bubbles by item key: a pending or delivered steer.
+    /// The prompt waiting for the running turn to end: outlined and removable.
+    var queuedKey: String? {
+        didSet { if oldValue != queuedKey { refresh(ids: [oldValue, queuedKey]) } }
+    }
+    /// Captions beneath user bubbles by item key: a pending or delivered
+    /// steer, or a queued prompt.
     var userCaptions: [String: String] = [:] {
         didSet {
             guard oldValue != userCaptions else { return }
@@ -165,6 +178,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     /// trim dropped a group's first member, so its id moved to the next one.
     private(set) var renamedGroups: [String: String] = [:]
     let cursor: AgentChatTimelineCursor
+    private var openQuestions: Set<String> = []
     private var heights: [String: (key: HeightKey, height: CGFloat)] = [:]
     private var verbCache: [String: (revision: Int, verb: AgentToolVerb)] = [:]
     private var timer: Timer?
@@ -215,6 +229,9 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     @objc private func clicked(_ recognizer: NSClickGestureRecognizer) {
         onSelect()
         guard let window = tableView.window else { return }
+        if questionForms.values.contains(where: { form in
+            form.isDescendant(of: tableView) && form.bounds.contains(form.convert(recognizer.location(in: nil), from: nil))
+        }) { return }
         // Selecting prose keeps its text view as first responder; a click
         // elsewhere (a step after a selection) still focuses the table.
         if let text = window.firstResponder as? NSTextView, text.isDescendant(of: tableView),
@@ -353,6 +370,14 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
         refresh(rows: [index], animated: true)
     }
 
+    /// A form opened or ended, which changes its height but not its row.
+    func remeasureQuestions() {
+        let open = Set(questionForms.filter { $0.value.state == .open }.keys)
+        guard open != openQuestions else { return }
+        openQuestions = open
+        noteHeights(IndexSet(rows.indices.filter { if case .questions = rows[$0] { true } else { false } }), animated: false)
+    }
+
     private func refresh(ids: [String?]) {
         let wanted = Set(ids.compactMap { $0 })
         guard !wanted.isEmpty else { return }
@@ -409,7 +434,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
             lastReconfiguredRows = reconfigured
             noteHeights(changed.subtracting(collapsing), animated: false)
             noteHeights(collapsing, animated: true)
-            finishApply(follow: follow)
+            finishApply(follow: follow, old: old)
             return
         }
 
@@ -444,7 +469,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
             lastReconfiguredRows = []
             prune(Set(newIDs))
             tableView.reloadData()
-            finishApply(follow: follow)
+            finishApply(follow: follow, old: old)
             return
         }
         prune(Set(newIDs))
@@ -466,7 +491,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
         lastReconfiguredRows = reconfigured
         noteHeights(changed.subtracting(collapsing), animated: false)
         noteHeights(collapsing, animated: true)
-        finishApply(follow: follow)
+        finishApply(follow: follow, old: old)
     }
 
     static let maximumSpliceChanges = 16
@@ -491,13 +516,24 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
         return (removed, inserted, Array(zip(survivorsOld, survivorsNew)).map { (old: $0.0, new: $0.1) })
     }
 
-    private func finishApply(follow: Bool) {
+    /// A questionnaire taller than the transcript opens at its first question
+    /// rather than at Send.
+    private func finishApply(follow: Bool, old: [AgentTimelineRow]) {
         if follow { scrollToEnd() }
+        if follow, let row = rows.lastIndex(where: { if case .questions = $0 { true } else { false } }),
+           !old.contains(where: { $0.id == rows[row].id }), let clip = tableView.enclosingScrollView?.contentView {
+            let top = row > 0 && rows[row - 1].id.hasSuffix("-introduction") ? row - 1 : row
+            let y = tableView.rect(ofRow: top).minY
+            if y < clip.bounds.minY {
+                clip.scroll(to: NSPoint(x: 0, y: y))
+                tableView.enclosingScrollView?.reflectScrolledClipView(clip)
+            }
+        }
         updateTimer()
         cursor.rowsChanged()
     }
 
-    private func scrollToEnd() {
+    func scrollToEnd() {
         if !rows.isEmpty, let scroll = tableView.enclosingScrollView {
             tableView.layoutSubtreeIfNeeded()
             // A long message row is often taller than the viewport;
@@ -580,12 +616,13 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
         if verbCache.count > 4_096 { verbCache.removeAll(keepingCapacity: true) }
     }
 
-    private enum Kind { case user, prose, activity, record, plan, notice }
+    private enum Kind { case user, prose, questions, activity, record, plan, notice }
 
     private static func kind(_ row: AgentTimelineRow) -> Kind {
         switch row {
         case .user: .user
         case .prose: .prose
+        case .questions: .questions
         case .activity: .activity
         case .approvalRecord: .record
         case .plan: .plan
@@ -607,6 +644,10 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
         let view: NSTableCellView
         switch rows[row] {
         case .user: view = make(UserBubbleCellView.reuseIdentifier) { UserBubbleCellView() }
+        case .questions:
+            // Forms outlive their cells. A fresh host prevents row reuse from
+            // showing one message's form under another.
+            view = NSTableCellView()
         case .prose: view = make(ProseCellView.reuseIdentifier) { ProseCellView() }
         case .activity: view = make(ActivityCardView.reuseIdentifier) { ActivityCardView() }
         case .approvalRecord: view = make(ApprovalRecordView.reuseIdentifier) { ApprovalRecordView() }
@@ -644,7 +685,13 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
         let actions = rowActions
         switch rows[row] {
         case .user(let item):
-            (view as? UserBubbleCellView)?.configure(item: item, actions: actions, caption: userCaptions[item.key])
+            (view as? UserBubbleCellView)?.configure(item: item, actions: actions, caption: userCaptions[item.key],
+                                                     isQueued: item.key == queuedKey)
+        case .questions(let set):
+            guard let form = questionForms[set.key], form.superview !== view else { return }
+            form.frame = view.bounds
+            form.autoresizingMask = [.width, .height]
+            view.addSubview(form)
         case .prose(let item):
             // The row grows with the message; `finishApply` keeps the
             // transcript itself pinned to the end while the reader follows.
@@ -695,6 +742,9 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
             }
             return HeightKey(revision: group.revision, width: width, zoom: zoom, expanded: expandedOverrides[group.id],
                              state: group.state, showAll: showAllGroups.contains(group.id), extra: hasher.finalize())
+        case .questions(let set):
+            return HeightKey(revision: set.revision, width: width, zoom: zoom, expanded: nil, state: nil, showAll: false,
+                             extra: questionForms[set.key]?.state == .open ? 1 : 0)
         case .prose(let item):
             let length = if case .assistant(let text) = item.content { text.utf16.count } else { 0 }
             return HeightKey(revision: item.revision, width: width, zoom: zoom, expanded: nil, state: nil, showAll: false, extra: length)
@@ -704,6 +754,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
             hasher.combine(length)
             hasher.combine(item.attachments.count)
             hasher.combine(userCaptions[item.key])
+            hasher.combine(item.key == queuedKey)
             return HeightKey(revision: item.revision, width: width, zoom: zoom, expanded: nil, state: nil, showAll: false,
                              extra: hasher.finalize())
         case .notice(let item):
@@ -716,7 +767,9 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
 
     private func measure(_ row: AgentTimelineRow, width: CGFloat) -> CGFloat {
         switch row {
-        case .user(let item): UserBubbleCellView.height(item: item, width: width, caption: userCaptions[item.key])
+        case .user(let item): UserBubbleCellView.height(item: item, width: width, caption: userCaptions[item.key],
+                                                          isQueued: item.key == queuedKey)
+        case .questions(let set): questionForms[set.key]?.height(for: width) ?? 1
         case .prose(let item): ProseCellView.height(item: item, width: width)
         case .activity(let group):
             ActivityCardView.height(group: group, expandedOverride: expandedOverrides[group.id], showAll: showAllGroups.contains(group.id),

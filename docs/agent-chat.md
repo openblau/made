@@ -7,7 +7,8 @@ one JSON-RPC 2.0 message per line over the agent's stdin/stdout.
 
 Source: `apple/Sources/Pilot/AgentChat/`. Tests: `AgentChatTests`,
 `AgentTranscriptTests`, `AgentToolVerbTests`, `AgentRedactionTests`,
-`AgentActivityMachineTests`, `AgentTimelineTests`, and `AgentChatGalleryTests`.
+`AgentActivityMachineTests`, `AgentTimelineTests`, `AgentQuestionTests`, and
+`AgentChatGalleryTests`.
 
 ## How each agent is launched
 
@@ -117,7 +118,10 @@ The transcript has three tiers of disclosure.
    hover-only **Copy** for the whole message plus one per fenced code block;
    ` ```diff ` fences are colored by `+`/`−` line. Only `http`, `https`, and
    `mailto` links survive. User messages are right-aligned bubbles with no copy
-   control. Plans render as one `☰ Plan · 3/7 done` row at the latest position
+   control, and their attachments are small chips above the text. A prompt
+   queued for the next turn is an outlined bubble at the end of the transcript.
+   A closing questionnaire renders as a form (see [Questions](#questions)).
+   Plans render as one `☰ Plan · 3/7 done` row at the latest position
    of their turn.
 2. **Activity**: consecutive tool calls, reasoning, and subagents between two
    narrative rows fold into one activity card that streams while live and
@@ -133,23 +137,28 @@ appear only on hover and only for prose, code blocks, and step commands.
 `AgentTimeline.project` folds the root transcript into rows. Approval records
 and plan updates do not split a group. Consecutive subagents inside a group
 become one roster. Decided approval records render after the group holding
-their tool call.
+their tool call, except automatic ones, which fold into their step as a check
+mark and "Auto-approved".
 
-The collapsed header reads
-`{summary} · {n} steps · {k} failed · {n} stopped · {duration}`, for example
-`Explored files · 9 steps · 1 failed · 42s`. The summary truncates first,
-then the step count; the failed count (drawn in the failure color), stopped
-count, and duration never do. The summary comes from the dominant kind of step: reads and searches
+The collapsed header is one plain line,
+`{summary}  {n} steps, {n} commands auto-approved, {k} failed, {n} stopped  {duration}`,
+for example `Explored files  9 steps, 1 failed  42s`. A narrow header drops the
+auto-approved count first. The failed count (drawn in the failure color),
+stopped count, and duration always stay. The summary comes from the dominant kind of step: reads and searches
 give "Explored files" (or the repository name when one is supplied), edits
 "Edited files", commands "Ran commands", fetches and web searches
 "Researched", and subagents "Coordinated agents". When no single kind covers at
-least half the steps, the summary is "Worked".
+least half the steps, the summary is "Worked". A live group uses the present
+tense ("Exploring files", "Working").
+
+Expanded steps sit in a card indented under the header, with the verb in a
+muted column and the subject beside it.
 
 Weight scales with size:
 
 - A settled group of at most three rows with no failures, subagents, or
   pending approval renders inline without card chrome.
-- A live group past 15 rows shows its last 6 under "N earlier".
+- A live group past 15 rows shows its last 6 under "N earlier steps".
 - An expanded settled group past 15 rows shows its first 2 and last 2 around
   "Show N more".
 - A collapsed group still lists its failed steps and failed agents beneath
@@ -175,8 +184,9 @@ event can be lost.
 Collapse is never driven by a timer or the scroll position. Live and idle
 cards are expanded; settling and settled cards are collapsed. A user's
 disclosure toggle overrides that for the group. While live, the card streams
-the newest step at the bottom and shows a shimmer status line (static under
-Reduce Motion, updated at most four times a second) with the elapsed time.
+the newest step at the bottom and shows the elapsed time in its header. When no
+step is running, a shimmer status line (static under Reduce Motion, updated at
+most four times a second) joins the header.
 
 ### Verbs and glyphs
 
@@ -232,7 +242,8 @@ Durations are client receive times; replayed history has none.
 While the newest item of a running turn is an open thought, the card's live
 line is the last complete sentence of that thought (Markdown stripped,
 redacted, at most 80 characters). Otherwise it shows "Waiting for approval"
-when a request is pending, then the running step's verb, then "Working…".
+when a request is pending, then "Working…". It is hidden while a step is
+running, because that step's own row already says so.
 When the thought ends (at the next item in its session, a new message ID, or
 the end of the turn), it settles into the card as `Thought for 12s`. Without
 both times, for example in replayed history, it reads `Thought`.
@@ -243,8 +254,8 @@ when reasoning export is allowed (see [Inspector](#inspector)).
 
 Pilot does not enable Claude's thinking summaries; it does not set
 `CLAUDE_CODE_THINKING_DISPLAY`. Claude Code sends no thought chunks by
-default, so for Claude the live line normally shows the running step's verb
-or "Working…" and never claims a thought.
+default, so for Claude the live line normally shows "Working…" and never claims
+a thought.
 
 ## Subagents
 
@@ -390,8 +401,9 @@ relaunching.
   returns it to the draft. A failure, an unrecognized outcome, or no answer
   within 15 seconds returns the text to the draft with an error.
 - **Queue for next turn** applies to agents that do not advertise steering.
-  Queued text fills one slot (later text is appended), can be edited or
-  removed, and is sent only after the turn ends with stop reason `end_turn`.
+  Queued text fills one slot (later text is appended) and shows as an outlined
+  bubble, "Queued for after this turn". It can be edited or removed there, and
+  is sent only after the turn ends with stop reason `end_turn`.
   Any other ending returns it to the draft, as do stopping, restarting, or
   switching the agent and a closed connection.
 - **Ask to retry…** (failed steps) and **Ask to continue…** (failed agents)
@@ -401,18 +413,51 @@ relaunching.
 - **Send again** appears on the notice of a failed turn and resends the last
   prompt's text and attachments.
 
+## Questions
+
+Some agents end a turn with a questionnaire written as Markdown. Pilot shows it
+as a form when the reply **ends** with one to twelve questions, each followed by
+two to twelve choices numbered from 1. Choices must be written `[1]`, or as a
+plain numbered list with at least one marked "(Recommended)". Anything else,
+including replies with code blocks, over 32 KiB, or with prose after the
+choices, stays ordinary prose. Replayed questionnaires also stay prose.
+
+- Each question takes one answer, or several when it says so ("choose any") or
+  recommends more than one. The agent's own "Other" choice becomes the
+  **Something else** field that every question ends with.
+- A pane at least 520 pt wide shows all questions in the transcript, with
+  **Use Recommended** and **Send Answers** below them. A narrower pane docks
+  them above the composer one at a time, with **Back** and **Next**. Resizing
+  keeps the answers.
+- The agent's recommended choices start out selected, but nothing is sent until
+  the user presses **Send Answers**. A questionnaire is never treated as an
+  approval.
+- Answers go to the agent as an ordinary prompt with one numbered line per
+  question, such as `1. [2] App-local only`. Written answers are marked
+  "Other:".
+- The user can type in the composer instead. Its placeholder says "Or answer in
+  your own words", and an unsent draft survives sending the form. A narrow pane
+  with a draft keeps the composer in place of the docked questions.
+- **Copy Questions** in the form's context menu copies the redacted message.
+
+Source: `AgentQuestions.swift` (parsing and drafts),
+`AgentQuestionFormView.swift`, and `AgentQuestionPresenter.swift` (inline or
+docked).
+
 ## Approvals
 
 A pending request docks above the composer as an approval card for the head of
-the queue, with "N more" when others wait. The card names the requesting agent
-(the root agent, the subagent's title, or "untracked subagent"), and shows the
-title, the requested action ("Run git push", never "Running" before it is
-approved), and full command or arguments in a scrollable monospaced view.
+the queue, with "N more" when others wait. The card asks for the action
+("Run a command in made?", never "Running" before it is approved) over the full
+command or arguments in monospaced text, which scrolls when it is long. It names
+the requesting agent when that is not the root agent (the subagent's title, or
+"untracked subagent").
 Control and bidirectional characters are escaped so the input reads exactly as
 it will run, and secrets are masked behind **Reveal secrets**.
 
-- The card shows one button per option the agent sent, in the agent's order,
-  with the agent's own names (single-line redacted). Pilot keeps no
+- The card shows one button per option the agent sent, with the agent's own
+  names (single-line redacted). The agent's first option is the rightmost.
+  Pilot keeps no
   allowlist and never answers on the user's behalf unless the user turned on
   [Auto-approve](#auto-approve) for the session.
 - Only the first option can be the default, and never when it is
@@ -421,7 +466,8 @@ it will run, and secrets are masked behind **Reveal secrets**.
 - The card never takes focus by itself. Return chooses the default only after
   the user focuses the card, and only for the request that was showing when it
   was focused.
-- **Cancel Request** answers `cancelled`.
+- **Cancel Request** answers `cancelled`. It is in the card's context menu and
+  accessibility actions, and is also a button when no option rejects.
 
 A decision is recorded only after the answer was written to a live connection.
 The record stays in the timeline after its group as "Approved · <option>"
@@ -436,8 +482,9 @@ Stopping a turn, a closed connection, or a restart records open requests as
 
 ### Auto-approve
 
-A small **Auto-approve** switch sits at the top right of the composer, above
-the input and opposite the Steer / Queue chip. It appears only while a session
+A small **Auto-approve** switch sits beside the paperclip under the composer's
+input. Narrow composers drop its label, and the narrowest move it above the
+input. It appears only while a session
 is up (ready or running a turn) and is hidden while the agent starts, needs
 setup, or failed.
 
@@ -455,7 +502,8 @@ setup, or failed.
   automatically.
 - A request already waiting when the user confirms is approved the same way.
 - Each automatic answer still produces its decided record, shown as
-  "Auto-approved · <option>" and exported with `autoApproved: true` in the
+  "Auto-approved" on its step (or as its own row when the step is not in the
+  transcript) and exported with `autoApproved: true` in the
   Inspector's run trace. It follows the same rule as a manual decision: the
   record is written only after the answer reached a live connection.
 
@@ -498,10 +546,10 @@ deleted. Removing an unsent chip also removes its copy.
 ### Model picker
 
 The composer's model trigger (`agent-chat.agent`, "Model and provider") shows
-the provider mark, model, and reasoning level when available, for example
-"6.1 Sol Low". Compact composers show the provider mark alone. The trigger
-opens a Liquid Glass card above the composer. A blue glass dot marks the
-current model and reasoning level.
+the model and reasoning level when available, for example "6.1 Sol Low", and
+the agent's name until a model is known. Compact composers show the provider
+mark alone. The trigger opens a Liquid Glass card above the composer. A blue
+glass dot marks the current model and reasoning level.
 
 - The right rail opens on the running agent. Select another provider or
   Favorites to browse its models.

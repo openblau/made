@@ -130,11 +130,11 @@ struct AgentToolVerbTests {
 
     @Test
     func approvalsDescribeTheRequestWithoutClaimingItRuns() {
-        #expect(ApprovalCardView.requestPhrase(verb("Bash", ["command": "git push origin main"])) == "Run git push origin main")
-        #expect(ApprovalCardView.requestPhrase(verb("Read", ["file_path": "/a/b.swift"])) == "Read b.swift")
-        #expect(ApprovalCardView.requestPhrase(verb("Edit", ["file_path": "/a/b.swift"])) == "Edit b.swift")
+        #expect(verb("Bash", ["command": "git push origin main"]).requestPhrase == "Run git push origin main")
+        #expect(verb("Read", ["file_path": "/a/b.swift"]).requestPhrase == "Read b.swift")
+        #expect(verb("Edit", ["file_path": "/a/b.swift"]).requestPhrase == "Edit b.swift")
         let unknown = verb(title: "Frobnicate widgets")
-        #expect(ApprovalCardView.requestPhrase(unknown) == unknown.live)
+        #expect(unknown.requestPhrase == unknown.live)
     }
 
     @Test

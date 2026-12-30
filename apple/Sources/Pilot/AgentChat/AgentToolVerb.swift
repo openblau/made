@@ -68,6 +68,34 @@ extension AgentToolVerb {
     }
 }
 
+extension AgentToolVerb {
+    /// What the step does, without claiming that it already runs or ran:
+    /// "Running git push" → "Run git push". Labels without a tense (an
+    /// unknown tool's title) are returned as they are.
+    var requestPhrase: String {
+        guard let base = baseVerb else { return live }
+        return base + live.drop(while: \.isLetter)
+    }
+
+    /// The step row's two columns, "Run" and "git status". Nil when the label
+    /// has no object to set apart ("Compacted conversation", "Thought").
+    func columns(running: Bool) -> (verb: String, subject: String)? {
+        guard let base = baseVerb, !["Compact", "Switch", "Reason"].contains(base) else { return nil }
+        let subject = (running ? live : settled).drop(while: \.isLetter).drop { $0 == ":" || $0 == " " }
+        return subject.isEmpty ? nil : (base == "Delegate" ? "Agent" : base, String(subject))
+    }
+
+    private static let baseVerbs = [
+        "Running": "Run", "Reading": "Read", "Searching": "Search", "Editing": "Edit", "Creating": "Create",
+        "Deleting": "Delete", "Moving": "Move", "Fetching": "Fetch", "Updating": "Update", "Using": "Use",
+        "Delegating": "Delegate", "Compacting": "Compact", "Switching": "Switch", "Reasoning": "Reason",
+    ]
+
+    private var baseVerb: String? {
+        live == settled ? nil : Self.baseVerbs[String(live.prefix(while: \.isLetter))]
+    }
+}
+
 // MARK: - Resolution
 
 /// What a tool call does, before any label is built.

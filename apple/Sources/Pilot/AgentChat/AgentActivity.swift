@@ -83,6 +83,7 @@ import Foundation
 enum AgentTimelineRow: Equatable, Identifiable, Sendable {
     case user(AgentChatItem)
     case prose(AgentChatItem)
+    case questions(AgentQuestionSet)
     case activity(AgentActivityGroup)
     case approvalRecord(AgentChatItem)
     case plan(AgentChatItem)
@@ -92,6 +93,7 @@ enum AgentTimelineRow: Equatable, Identifiable, Sendable {
         switch self {
         case .user(let item), .prose(let item), .approvalRecord(let item), .plan(let item), .notice(let item):
             item.key
+        case .questions(let set): "questions-" + set.key
         case .activity(let group):
             group.id
         }
@@ -128,9 +130,11 @@ struct AgentActivityGroup: Equatable, Identifiable, Sendable {
     var stoppedCount = 0
     /// Redacted live line: thought sentence, "Waiting for approval", live verb, or "Working…".
     var liveStatus: String?
-    /// "Explored repo", "Edited files", …
+    /// "Exploring repo" while live, then "Explored repo".
     var summary = ""
     var hasPendingApproval = false
+    /// Only fold records with a matching step. Orphan decisions stay visible.
+    var autoApprovedCalls: Set<String> = []
     /// The turn's plan progress, set while the group is live so the card can
     /// show "Plan · 3/7 done" beside the live line.
     var plan: AgentPlanProgress?
@@ -404,6 +408,8 @@ struct AgentTimelineFolder {
                 rows.append(.activity(groups[index]))
                 turns.append(drafts[index].items.map(\.turnIndex).max() ?? 0)
                 for record in drafts[index].records {
+                    if case .approval(let approval) = record.content, approval.autoApproved,
+                       let id = approval.toolCallID, groups[index].autoApprovedCalls.contains(id) { continue }
                     rows.append(.approvalRecord(record))
                     turns.append(record.turnIndex)
                 }
@@ -424,7 +430,7 @@ struct AgentTimelineFolder {
         switch row {
         case .user(let item), .prose(let item), .approvalRecord(let item), .plan(let item), .notice(let item):
             item.turnIndex
-        case .activity:
+        case .activity, .questions:
             0
         }
     }
@@ -506,10 +512,22 @@ struct AgentGroupContext {
         }
         flushRoster()
         for approval in draft.pendingApprovals { revision = max(revision, approval.revision) }
+        if !draft.records.isEmpty {
+            let calls = Set(draft.items.compactMap { item -> String? in
+                guard case .tool(let tool) = item.content, !tool.toolCallID.isEmpty else { return nil }
+                return tool.toolCallID
+            })
+            for record in draft.records {
+                guard case .approval(let approval) = record.content, approval.autoApproved,
+                      let id = approval.toolCallID, calls.contains(id) else { continue }
+                group.autoApprovedCalls.insert(id)
+                revision = max(revision, record.revision)
+            }
+        }
         group.revision = revision
         group.hasPendingApproval = !draft.pendingApprovals.isEmpty
-        group.summary = tally.summary(repositoryName: repositoryName)
         group.state = state(of: draft, id: group.id)
+        group.summary = tally.summary(repositoryName: repositoryName, live: group.isLive)
         group.startedAt = startedAt
         group.endedAt = group.isLive ? nil : endedAt
         if group.state == .live { group.liveStatus = liveStatus(draft, hasPendingApproval: group.hasPendingApproval) }
@@ -582,22 +600,22 @@ struct AgentGlyphTally {
 
     /// The family with a unique maximum covering at least half the counted
     /// steps names the group; otherwise "Worked".
-    func summary(repositoryName: String?) -> String {
+    func summary(repositoryName: String?, live: Bool = false) -> String {
         var all = counts
         all[.agents, default: 0] += agents
         let total = all.values.reduce(0, +)
-        guard total > 0 else { return thoughts > 0 ? "Thought" : "Worked" }
+        guard total > 0 else { return thoughts > 0 ? (live ? "Thinking" : "Thought") : live ? "Working" : "Worked" }
         let top = all.values.max() ?? 0
         let leaders = Family.allCases.filter { all[$0] == top }
-        guard leaders.count == 1, let leader = leaders.first, top * 2 >= total else { return "Worked" }
+        guard leaders.count == 1, let leader = leaders.first, top * 2 >= total else { return live ? "Working" : "Worked" }
         switch leader {
         case .explore:
             let name = repositoryName.map(redactInline).flatMap { $0.isEmpty ? nil : $0 } ?? "files"
-            return "Explored \(AgentToolResolver.clip(name, 40))"
-        case .edit: return "Edited files"
-        case .shell: return "Ran commands"
-        case .research: return "Researched"
-        case .agents: return "Coordinated agents"
+            return (live ? "Exploring " : "Explored ") + AgentToolResolver.clip(name, 40)
+        case .edit: return live ? "Editing files" : "Edited files"
+        case .shell: return live ? "Running commands" : "Ran commands"
+        case .research: return live ? "Researching" : "Researched"
+        case .agents: return live ? "Coordinating agents" : "Coordinated agents"
         }
     }
 }
@@ -786,6 +804,25 @@ extension AgentActivityGroup {
         }
     }
 
+    /// A tool step still runs, so its own row already says what happens now.
+    var hasRunningStep: Bool {
+        members.contains { member in
+            if case .step(let item) = member, case .tool(let tool) = item.content { tool.isRunning } else { false }
+        }
+    }
+
+    /// "6 commands auto-approved": steps the Auto-approve switch answered for.
+    var autoApprovedLabel: String? {
+        let count = autoApprovedCalls.count
+        guard count > 0 else { return nil }
+        let commands = members.allSatisfy { member in
+            guard case .step(let item) = member, case .tool(let tool) = item.content,
+                  autoApprovedCalls.contains(tool.toolCallID) else { return true }
+            return tool.kind == .execute
+        }
+        return "\(count) \(commands ? "command" : "request")\(count == 1 ? "" : "s") auto-approved"
+    }
+
     var hasAgents: Bool { members.contains { if case .agents = $0 { true } else { false } } }
 
     /// Settling or settled, ≤ 3 rows, no failures, no agents, no pending
@@ -793,7 +830,7 @@ extension AgentActivityGroup {
     /// doesn't animate closed and then reopen as inline rows.
     var rendersInline: Bool {
         (state == .settled || state == .settling) && rowCount <= Self.inlineRowLimit && failedCount == 0
-            && !hasAgents && !hasPendingApproval
+            && !hasAgents && !hasPendingApproval && autoApprovedCalls.isEmpty
     }
 
     /// A settling card that animates closed. A settling group that renders

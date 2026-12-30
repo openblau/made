@@ -550,7 +550,7 @@ struct AgentChatInspectorGalleryTests {
         let card = AgentChatItem(id: "subagent-child-1", content: .subagent(.init(childSessionID: "child-1", title: "Research", detail: nil, state: "idle", error: nil)))
         let content = AgentInspectorContent(subject: .agent(childSessionID: "child-1"), title: "Research", agentName: "Claude",
                                             item: card, group: group, finalProse: "Done.")
-        for (height, expands) in [(CGFloat(1_000), true), (CGFloat(300), false)] {
+        for (height, expands) in [(CGFloat(1_200), true), (CGFloat(300), false)] {
             inspector.view.frame = NSRect(x: 0, y: 0, width: 360, height: height)
             inspector.present(content, tab: nil)
             inspector.view.layoutSubtreeIfNeeded()

@@ -36,19 +36,26 @@ private enum ApprovalInputMeasure {
 }
 
 /// A pending permission request, docked above the composer (head of the
-/// queue). Names the requesting agent (`approval.agentName`: root, child
-/// title, or "untracked subagent"); shows the title, verb, and the full
-/// `verb.exactInput` in a scrollable monospaced view with secrets masked and a
-/// reveal affordance. One button per agent option in the agent's order with
-/// names verbatim; never default/primary on allow_always or mode-changing
-/// (exit-plan-*) options; plus "Cancel Request". Buttons wrap vertically when
-/// narrow. Never takes first responder automatically; Return activates the
+/// queue): what would happen, the exact input with secrets masked and a reveal
+/// affordance, and one button per agent option with names verbatim. A
+/// one-line input sits beside the buttons; anything longer gets a scrollable
+/// well above them, so the whole input can always be reviewed. The agent's
+/// first option is rightmost, and on top when a narrow card stacks them. A
+/// line above the title names a requesting subagent and counts the requests
+/// behind this one. "Cancel Request" is a button when no option declines, and
+/// always in the card's context menu.
+///
+/// Never default/primary on allow_always or mode-changing (exit-plan-*)
+/// options. Never takes first responder automatically; Return activates the
 /// first option only when the card has explicit focus.
 final class ApprovalCardView: NSView {
     static let accessibilityIdentifierValue = "agent-chat.approval"
-    static let padding: CGFloat = 12
+    static let padding = NSSize(width: 14, height: 12)
     static let maximumInputHeight: CGFloat = 120
-    static let inputInset = NSSize(width: 6, height: 4)
+    static let inputInset = NSSize(width: 8, height: 6)
+    /// Least width the text keeps when the buttons sit beside it.
+    static let minimumTextWidth: CGFloat = 140
+    static let columnGap: CGFloat = 16
     static let buttonSpacing: CGFloat = 8
     static let maximumInputCharacters = 64 * 1_024
     /// Redacted before the shown input is clipped, so a secret crossing the
@@ -59,7 +66,7 @@ final class ApprovalCardView: NSView {
     static let revealTitle = "Reveal secrets"
     static let hideTitle = "Hide secrets"
     static var headerFont: NSFont { AgentChatText.font(12) }
-    static var titleFont: NSFont { AgentChatText.font(13, .semibold) }
+    static var titleFont: NSFont { AgentChatText.font(13) }
     static var inputFont: NSFont { AgentChatText.font(12, monospaced: true) }
     static var buttonFont: NSFont { AgentChatText.font(13) }
 
@@ -71,25 +78,28 @@ final class ApprovalCardView: NSView {
             var isDefault: Bool
         }
 
+        /// The requesting subagent and "N more"; empty for the usual request.
         var header: String
         var title: String
+        /// What the call does, when the agent's own title says it differently.
         var verbLine: String?
-        var glyph: AgentToolVerb.Glyph
+        /// Empty when there is nothing to review beyond the title.
         var maskedInput: String
         /// Raw input for "Reveal secrets"; nil when nothing was masked or no
         /// unredacted input was supplied.
         var revealedInput: String?
         var options: [Option]
+        /// No option declines, so the card itself offers "Cancel Request".
+        var showsCancel: Bool
 
         var defaultOptionID: String? { options.first { $0.isDefault }?.id }
     }
 
-    let surface = AgentChatSurfaceView(fill: .card, cornerRadius: 10)
+    let surface = AgentChatSurfaceView(fill: .card, border: .cardBorder, cornerRadius: 10)
     let headerLabel = AgentChatText.makeLabel()
-    let glyph = NSImageView()
     let titleLabel = AgentChatText.makeLabel(wrapping: true, selectable: true)
     let verbLabel = AgentChatText.makeLabel()
-    let inputSurface = AgentChatSurfaceView(fill: .thread, cornerRadius: 6)
+    let inputSurface = AgentChatSurfaceView(fill: .field, border: .cardBorder, cornerRadius: 6)
     let inputScroll = NSScrollView()
     let inputText: NSTextView
     let revealButton = AgentChatClosureButton.link(revealTitle)
@@ -132,12 +142,18 @@ final class ApprovalCardView: NSView {
         inputScroll.scrollerStyle = .overlay
         inputScroll.borderType = .noBorder
         inputScroll.documentView = inputText
-        glyph.imageScaling = .scaleProportionallyUpOrDown
         cancelButton.font = Self.buttonFont
         cancelButton.setAccessibilityIdentifier("agent-chat.approval.cancel")
         cancelButton.onPress = { [weak self] in self?.onCancelRequest() }
         revealButton.onPress = { [weak self] in self?.toggleReveal() }
-        for view in [surface, headerLabel, glyph, titleLabel, verbLabel, inputSurface, inputScroll, revealButton, cancelButton] as [NSView] {
+        let menu = NSMenu()
+        let cancel = NSMenuItem(title: Self.cancelTitle, action: #selector(cancelRequest), keyEquivalent: "")
+        cancel.target = self
+        menu.addItem(cancel)
+        self.menu = menu
+        setAccessibilityCustomActions([NSAccessibilityCustomAction(name: Self.cancelTitle, target: self,
+                                                                   selector: #selector(accessibilityCancel))])
+        for view in [surface, headerLabel, titleLabel, verbLabel, inputSurface, inputScroll, revealButton, cancelButton] as [NSView] {
             addSubview(view)
         }
     }
@@ -181,6 +197,15 @@ final class ApprovalCardView: NSView {
         var moreCount: Int
         var unredactedInput: String?
         var maskedInput: String?
+        var context: Context
+    }
+
+    /// Where the request comes from, which the agent doesn't say.
+    struct Context: Equatable {
+        /// The folder a command would run in.
+        var place: String?
+        /// The pane's own agent asks, so its name adds nothing.
+        var isRootAgent = false
     }
 
     private static var lastContent: (key: ContentKey, content: Content)?
@@ -191,24 +216,43 @@ final class ApprovalCardView: NSView {
     /// secret file (`.env`, keys): its content is masked whole, and the raw
     /// input sits behind "Reveal secrets".
     static func content(approval: AgentChatItem.Approval, verb: AgentToolVerb, moreCount: Int, unredactedInput: String?,
-                        maskedInput: String? = nil) -> Content {
+                        maskedInput: String? = nil, context: Context = Context()) -> Content {
         let key = ContentKey(approval: approval, verb: verb, moreCount: moreCount, unredactedInput: unredactedInput,
-                             maskedInput: maskedInput)
+                             maskedInput: maskedInput, context: context)
         if let lastContent, lastContent.key == key { return lastContent.content }
-        let content = makeContent(approval: approval, verb: verb, moreCount: moreCount, unredactedInput: unredactedInput,
-                                  maskedInput: maskedInput)
+        let content = makeContent(key)
         lastContent = (key, content)
         return content
     }
 
-    private static func makeContent(approval: AgentChatItem.Approval, verb: AgentToolVerb, moreCount: Int,
-                                    unredactedInput: String?, maskedInput: String?) -> Content {
-        var header = redactInline(String(approval.agentName.prefix(256))) + " is asking for permission"
-        if moreCount > 0 { header += " · \(moreCount) more" }
+    /// The agent's title, unless it only repeats the call: then what the call
+    /// does, as a question ("Run a command in made?").
+    private static func title(_ approval: AgentChatItem.Approval, verb: AgentToolVerb, input: String?, place: String?)
+        -> (text: String, isAgentTitle: Bool) {
+        let given = approval.title.trimmingCharacters(in: .whitespacesAndNewlines)
         // Redact, then clip: a cut can't split a secret into a head the
         // patterns no longer match.
-        let title = String(redactInline(String(approval.title.prefix(4_096))).prefix(512))
-        let verbText = redactInline(requestPhrase(verb))
+        let shown = String(redactInline(String(given.prefix(4_096))).prefix(512))
+        let phrase = redactInline(verb.requestPhrase)
+        var bare = given
+        for prefix in ["$ ", "run ", "running "] where bare.lowercased().hasPrefix(prefix) { bare = String(bare.dropFirst(prefix.count)) }
+        bare = bare.trimmingCharacters(in: CharacterSet(charactersIn: "`….").union(.whitespaces))
+        let isToolName = AgentToolResolver.namedCategories[AgentToolResolver.normalize(given)] != nil
+        let repeats = bare.isEmpty || isToolName || [phrase, verb.live, verb.settled].contains(shown)
+            || (verb.glyph == .shell && input?.hasPrefix(bare) == true)
+        guard repeats else { return (shown, true) }
+        if verb.glyph == .shell {
+            return ("Run a command" + (place.map { " in " + redactInline(String($0.prefix(80))) } ?? "") + "?", false)
+        }
+        return ((phrase == verb.live ? "Allow " : "") + phrase + "?", false)
+    }
+
+    private static func makeContent(_ key: ContentKey) -> Content {
+        let approval = key.approval, verb = key.verb, unredactedInput = key.unredactedInput, maskedInput = key.maskedInput
+        var header = key.context.isRootAgent ? "" : redactInline(String(approval.agentName.prefix(256))) + " is asking for permission"
+        if key.moreCount > 0 { header += (header.isEmpty ? "" : " · ") + "\(key.moreCount) more" }
+        let title = title(approval, verb: verb, input: unredactedInput ?? verb.exactInput, place: key.context.place)
+        let verbText = redactInline(verb.requestPhrase)
         let full = String((unredactedInput ?? verb.exactInput ?? approval.subject ?? approval.title).prefix(redactedInputCharacters))
         let source = String(escapedForReview(full).prefix(maximumInputCharacters))
         var masked = redactOutput(escapedForReview(maskedInput.map { String($0.prefix(redactedInputCharacters)) } ?? full),
@@ -222,13 +266,14 @@ final class ApprovalCardView: NSView {
             Content.Option(id: option.id, name: redactInline(String(option.name.prefix(256))),
                            isDefault: index == 0 && !modeChange && !isNeverDefault(option))
         }
+        let reveals = masked.redacted && unredactedInput != nil
         return Content(
-            header: header, title: title,
-            verbLine: verbText.isEmpty || verbText == title ? nil : verbText,
-            glyph: verb.glyph,
-            maskedInput: masked.text,
-            revealedInput: masked.redacted && unredactedInput != nil ? source : nil,
-            options: options
+            header: header, title: title.text,
+            verbLine: verb.glyph == .shell || !title.isAgentTitle || verbText.isEmpty ? nil : verbText,
+            maskedInput: masked.text == title.text ? "" : masked.text,
+            revealedInput: reveals ? source : nil,
+            options: options,
+            showsCancel: !approval.options.contains { $0.kind == .rejectOnce || $0.kind == .rejectAlways }
         )
     }
 
@@ -239,94 +284,107 @@ final class ApprovalCardView: NSView {
     }
 
     struct Frames {
-        var header: NSRect
-        var glyph: NSRect
-        var title: NSRect
+        var header: NSRect?
+        var title: NSRect = .zero
         var verb: NSRect?
-        var input: NSRect
+        var input: NSRect?
+        /// The input sits in its own well above the buttons.
+        var hasInputWell = false
         var reveal: NSRect?
-        /// Agent options in order, then Cancel Request.
-        var buttons: [NSRect]
-        var buttonsVertical: Bool
-        var height: CGFloat
+        /// Agent options in order, then Cancel Request when shown.
+        var buttons: [NSRect] = []
+        var buttonsVertical = false
+        var height: CGFloat = 0
     }
 
     static func frames(content: Content, width: CGFloat) -> Frames {
-        let contentWidth = max(1, width - padding * 2)
-        var y = padding
-        let headerLine = AgentChatText.lineHeight(headerFont)
-        let header = NSRect(x: padding, y: y, width: contentWidth, height: headerLine)
-        y += headerLine + 4
-        let titleWidth = max(1, contentWidth - 20)
-        let titleHeight = max(14, AgentChatText.height(content.title, font: titleFont, width: titleWidth, maximumLines: 3))
-        let lineTop = y
-        let title = NSRect(x: padding + 20, y: y, width: titleWidth, height: titleHeight)
-        let glyph = NSRect(x: padding, y: lineTop + (min(titleHeight, AgentChatText.lineHeight(titleFont)) - 14) / 2, width: 14, height: 14)
-        y += titleHeight
-        var verb: NSRect?
-        if content.verbLine != nil {
-            y += 2
-            verb = NSRect(x: padding + 20, y: y, width: titleWidth, height: headerLine)
-            y += headerLine
+        let contentWidth = max(1, width - padding.width * 2)
+        let sizes = (content.options.map(\.name) + (content.showsCancel ? [cancelTitle] : [])).map(buttonSize)
+        let total = sizes.reduce(0) { $0 + $1.width } + buttonSpacing * CGFloat(max(0, sizes.count - 1))
+        let rowHeight = sizes.map(\.height).max() ?? 0
+        let inputLine = AgentChatText.lineHeight(inputFont)
+        // Labels start early so their text lines up with the input's.
+        let textX = padding.width - AgentChatText.fieldInset
+
+        /// Lays the lines above the input in a column `column` wide.
+        func text(_ column: CGFloat) -> (frames: Frames, bottom: CGFloat) {
+            var frames = Frames()
+            var y = padding.height
+            let small = AgentChatText.lineHeight(headerFont)
+            if !content.header.isEmpty {
+                frames.header = NSRect(x: textX, y: y, width: column, height: small)
+                y += small + 2
+            }
+            let height = AgentChatText.height(content.title, font: titleFont, width: column, maximumLines: 3)
+            frames.title = NSRect(x: textX, y: y, width: column, height: height)
+            y += height
+            if content.verbLine != nil {
+                frames.verb = NSRect(x: textX, y: y + 2, width: column, height: small)
+                y += small + 2
+            }
+            return (frames, y)
         }
-        y += 8
-        let textWidth = contentWidth - inputInset.width * 2
-        let measured = max(ApprovalInputMeasure.height(content.maskedInput, font: inputFont, width: textWidth),
-                           content.revealedInput.map { ApprovalInputMeasure.height($0, font: inputFont, width: textWidth) } ?? 0)
-        let inputHeight = min(maximumInputHeight, max(AgentChatText.lineHeight(inputFont), measured) + inputInset.height * 2)
-        let input = NSRect(x: padding, y: y, width: contentWidth, height: inputHeight)
-        y += inputHeight
-        var reveal: NSRect?
+
+        let beside = contentWidth - total - columnGap
+        if beside >= minimumTextWidth, content.revealedInput == nil,
+           content.maskedInput.isEmpty || ApprovalInputMeasure.height(content.maskedInput, font: inputFont, width: beside) <= inputLine + 1 {
+            var (frames, y) = text(beside)
+            if !content.maskedInput.isEmpty {
+                frames.input = NSRect(x: padding.width, y: y + 3, width: beside, height: inputLine)
+                y += inputLine + 3
+            }
+            frames.height = max(y, padding.height + rowHeight) + padding.height
+            // The first option is rightmost, where a default button belongs.
+            var x = width - padding.width
+            for size in sizes {
+                frames.buttons.append(NSRect(x: x - size.width, y: (frames.height - size.height) / 2, width: size.width, height: size.height))
+                x -= size.width + buttonSpacing
+            }
+            return frames
+        }
+
+        var (frames, y) = text(contentWidth)
+        if !content.maskedInput.isEmpty {
+            let textWidth = contentWidth - inputInset.width * 2
+            let measured = max(ApprovalInputMeasure.height(content.maskedInput, font: inputFont, width: textWidth),
+                               content.revealedInput.map { ApprovalInputMeasure.height($0, font: inputFont, width: textWidth) } ?? 0)
+            let height = min(maximumInputHeight, max(inputLine, measured) + inputInset.height * 2)
+            frames.input = NSRect(x: padding.width, y: y + 8, width: contentWidth, height: height)
+            frames.hasInputWell = true
+            y += height + 8
+        }
         if content.revealedInput != nil {
-            y += 4
             let size = AgentChatClosureButton.linkSize(revealTitle)
-            reveal = NSRect(x: padding + contentWidth - size.width, y: y, width: size.width, height: size.height)
-            y += size.height
+            frames.reveal = NSRect(x: textX, y: y + 4, width: size.width, height: size.height)
+            y += size.height + 4
         }
         y += 10
-        let sizes = (content.options.map(\.name) + [cancelTitle]).map(buttonSize)
-        let total = sizes.reduce(0) { $0 + $1.width } + buttonSpacing * CGFloat(max(0, sizes.count - 1))
-        let vertical = total > contentWidth
-        var buttons: [NSRect] = []
-        if vertical {
+        frames.buttonsVertical = total > contentWidth
+        if frames.buttonsVertical {
             for size in sizes {
-                buttons.append(NSRect(x: padding, y: y, width: contentWidth, height: size.height))
+                frames.buttons.append(NSRect(x: padding.width, y: y, width: contentWidth, height: size.height))
                 y += size.height + buttonSpacing
             }
-            y -= sizes.isEmpty ? 0 : buttonSpacing
+            y -= buttonSpacing
         } else {
-            var x = padding
-            let rowHeight = sizes.map(\.height).max() ?? 0
+            var x = width - padding.width
             for size in sizes {
-                buttons.append(NSRect(x: x, y: y + (rowHeight - size.height) / 2, width: size.width, height: size.height))
-                x += size.width + buttonSpacing
+                frames.buttons.append(NSRect(x: x - size.width, y: y + (rowHeight - size.height) / 2, width: size.width, height: size.height))
+                x -= size.width + buttonSpacing
             }
             y += rowHeight
         }
-        return Frames(header: header, glyph: glyph, title: title, verb: verb, input: input, reveal: reveal,
-                      buttons: buttons, buttonsVertical: vertical, height: y + padding)
+        frames.height = y + padding.height
+        return frames
     }
 
     /// `unredactedInput` (extension, defaulted) is the raw command/arguments;
     /// when given and it contains secrets, the card offers "Reveal secrets".
     static func height(approval: AgentChatItem.Approval, verb: AgentToolVerb, width: CGFloat, moreCount: Int = 0,
-                       unredactedInput: String? = nil, maskedInput: String? = nil) -> CGFloat {
+                       unredactedInput: String? = nil, maskedInput: String? = nil, context: Context = Context()) -> CGFloat {
         let content = content(approval: approval, verb: verb, moreCount: moreCount, unredactedInput: unredactedInput,
-                              maskedInput: maskedInput)
+                              maskedInput: maskedInput, context: context)
         return frames(content: content, width: width).height
-    }
-
-    /// What a request would do, without claiming it already runs:
-    /// "Running git push" → "Run git push". Labels without a tense (an
-    /// unknown tool's title) are returned as they are.
-    nonisolated static func requestPhrase(_ verb: AgentToolVerb) -> String {
-        let forms = ["Running": "Run", "Reading": "Read", "Searching": "Search", "Editing": "Edit", "Creating": "Create",
-                     "Deleting": "Delete", "Moving": "Move", "Fetching": "Fetch", "Updating": "Update", "Using": "Use",
-                     "Delegating": "Delegate", "Compacting": "Compact", "Switching": "Switch", "Reasoning": "Reason"]
-        let live = verb.live
-        let word = live.prefix { $0.isLetter }
-        guard live != verb.settled, let base = forms[String(word)] else { return live }
-        return base + live.dropFirst(word.count)
     }
 
     // MARK: Configuration
@@ -340,23 +398,25 @@ final class ApprovalCardView: NSView {
         onChoose: @escaping (String) -> Void,
         onCancelRequest: @escaping () -> Void,
         unredactedInput: String? = nil,
-        maskedInput: String? = nil
+        maskedInput: String? = nil,
+        context: Context = Context()
     ) {
         let isNewRequest = requestID != approval.requestID
         requestID = approval.requestID
         self.onChoose = onChoose
         self.onCancelRequest = onCancelRequest
         let content = Self.content(approval: approval, verb: verb, moreCount: moreCount, unredactedInput: unredactedInput,
-                                   maskedInput: maskedInput)
+                                   maskedInput: maskedInput, context: context)
         if isNewRequest || content.revealedInput == nil { isRevealed = false }
         if isNewRequest { armedRequestID = nil }
         self.content = content
         AgentChatText.apply(headerLabel, text: content.header, font: Self.headerFont, color: .textMuted)
-        glyph.image = AgentChatGlyphs.image(for: content.glyph)
-        glyph.contentTintColor = AgentChatPalette.color(.live)
         AgentChatText.apply(titleLabel, text: content.title, font: Self.titleFont, color: .textPrimary, maximumLines: 3)
         AgentChatText.apply(verbLabel, text: content.verbLine ?? "", font: Self.headerFont, color: .textMuted)
+        headerLabel.isHidden = content.header.isEmpty
         verbLabel.isHidden = content.verbLine == nil
+        inputScroll.isHidden = content.maskedInput.isEmpty
+        cancelButton.isHidden = !content.showsCancel
         updateInputText()
         revealButton.isHidden = content.revealedInput == nil
         while optionButtons.count > content.options.count { optionButtons.removeLast().removeFromSuperview() }
@@ -370,14 +430,13 @@ final class ApprovalCardView: NSView {
         for (button, option) in zip(optionButtons, content.options) {
             button.title = option.name
             button.toolTip = option.name
-            button.bezelColor = option.isDefault ? AgentChatPalette.color(.live) : nil
+            button.isPrimary = option.isDefault
             button.keyEquivalent = ""
             let id = option.id
             button.onPress = { [weak self] in self?.onChoose(id) }
         }
         cancelButton.keyEquivalent = ""
-        let label = content.header + ": " + content.title
-        setAccessibilityLabel(label)
+        setAccessibilityLabel([content.header, content.title].filter { !$0.isEmpty }.joined(separator: ": "))
         setAccessibilityHelp(content.defaultOptionID == nil ? nil
             : "Focus this request, then press Return to choose \(content.options[0].name)")
         if isNewRequest, window != nil {
@@ -416,19 +475,28 @@ final class ApprovalCardView: NSView {
         guard let content else { return }
         let frames = Self.frames(content: content, width: bounds.width)
         surface.frame = bounds
-        headerLabel.frame = frames.header
-        glyph.frame = frames.glyph
+        headerLabel.frame = frames.header ?? .zero
         titleLabel.frame = frames.title
         verbLabel.frame = frames.verb ?? .zero
-        inputSurface.frame = frames.input
-        inputScroll.frame = frames.input.insetBy(dx: 1, dy: 1)
+        let input = frames.input ?? .zero
+        inputSurface.isHidden = !frames.hasInputWell
+        inputSurface.frame = input
+        inputScroll.frame = input
+        inputText.textContainerInset = frames.hasInputWell ? Self.inputInset : .zero
+        inputText.textColor = AgentChatPalette.color(frames.hasInputWell ? .textPrimary : .textMuted)
         inputText.minSize = NSSize(width: 0, height: inputScroll.contentSize.height)
         inputText.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
         inputText.setFrameSize(NSSize(width: inputScroll.contentSize.width, height: inputText.frame.height))
         inputText.sizeToFit()
         revealButton.frame = frames.reveal ?? .zero
-        let buttons = optionButtons + [cancelButton]
-        for (button, frame) in zip(buttons, frames.buttons) { button.frame = frame }
+        for (button, frame) in zip(optionButtons + [cancelButton], frames.buttons) { button.frame = frame }
+    }
+
+    @objc private func cancelRequest() { onCancelRequest() }
+
+    @objc private func accessibilityCancel() -> Bool {
+        onCancelRequest()
+        return true
     }
 
     // MARK: Focus
@@ -513,7 +581,7 @@ final class ApprovalRecordView: NSTableCellView {
         switch decision {
         case .pending: ("Waiting for approval", .live, .running)
         case .chose(_, let name, let allows):
-            allows ? ((autoApproved ? "Auto-approved · " : "Approved · ") + redactInline(String(name.prefix(256))), .success, .done)
+            allows ? ((autoApproved ? "Auto-approved · " : "Approved · ") + redactInline(String(name.prefix(256))), .textMuted, .done)
                 : ("Rejected · " + redactInline(String(name.prefix(256))), .failure, .failed)
         case .cancelledByUser, .autoCancelled: ("Cancelled", .textMuted, .stopped)
         case .withdrawnByAgent: ("Withdrawn by agent", .textMuted, .stopped)
@@ -532,7 +600,7 @@ final class ApprovalRecordView: NSTableCellView {
         AgentChatText.apply(statusLabel, text: status.text, font: Self.font, color: status.color)
         let title = String(redactInline(String(approval.title.prefix(4_096))).prefix(512))
         let request = verb ?? Self.verb(for: approval)
-        let label = String(redactInline(ApprovalCardView.requestPhrase(request)).prefix(512))
+        let label = String(redactInline(request.requestPhrase).prefix(512))
         AgentChatText.apply(titleLabel, text: " · " + label, font: AgentChatText.font(12), color: .textMuted)
         titleLabel.toolTip = title
         setAccessibilityLabel("Permission: \(status.text), \(label)")
