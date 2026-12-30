@@ -10,7 +10,7 @@
   "overrides": {
     "@emnapi/core": "1.11.3",
     "@emnapi/runtime": "1.11.3",
-    "brace-expansion": "5.0.12",
+    "brace-expansion": "5.1.6",
     "cross-spawn": "7.1.2",
     "css-what": "8.1.0",
     "devalue": "5.9.4",
