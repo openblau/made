@@ -297,8 +297,8 @@ struct RemoteDesktopGroupLayoutTests {
             let dmSwitch = try #require(dynamicMode.first)
             #expect(dmSwitch.convert(dmSwitch.bounds, to: nil).maxY < hpSwitch.convert(hpSwitch.bounds, to: nil).minY,
                     "Dynamic mode sits underneath High Performance")
-            // Tab walks username, password, the four switches, then the
-            // footer's Share clipboard checkbox, and wraps.
+            // Tab walks username, password, the four form switches, then the
+            // footer's Share clipboard switch, and wraps.
             let password = try #require(descendants(form).compactMap { $0 as? NSSecureTextField }.first)
             let username = try #require(descendants(form).compactMap { $0 as? NSTextField }
                 .first { $0.isEditable && !($0 is NSSecureTextField) })
@@ -309,7 +309,7 @@ struct RemoteDesktopGroupLayoutTests {
                 #expect((stop as? RRSwitch)?.title == title)
             }
             stop = stop?.nextKeyView
-            #expect((stop as? NSButton)?.title == "Share clipboard")
+            #expect((stop as? RRSwitch)?.title == "Share clipboard")
             #expect(stop?.nextKeyView === username)
             #expect(form.autohidesScrollers)
             if size.height == 800 { #expect(form.verticalScroller?.isHidden == true) }
@@ -320,7 +320,7 @@ struct RemoteDesktopGroupLayoutTests {
         }
         // Each card's clipboard/status bar is a footer pinned to the card's
         // bottom edge, below the sign-in form, however tall the card is.
-        let clipboards = views.compactMap { $0 as? NSButton }.filter { $0.title == "Share clipboard" }
+        let clipboards = views.compactMap { $0 as? RRSwitch }.filter { $0.title == "Share clipboard" }
         #expect(clipboards.count == machines.count)
         for clipboard in clipboards {
             var ancestor = clipboard.superview
@@ -329,7 +329,7 @@ struct RemoteDesktopGroupLayoutTests {
             }
             let card = try #require(ancestor)
             let cardFrame = card.convert(card.bounds, to: nil)
-            let footerFrame = clipboard.convert(clipboard.bounds, to: nil)
+            let footerFrame = clipboard.row.convert(clipboard.row.bounds, to: nil)
             #expect(footerFrame.minY - cardFrame.minY < 20, "Share clipboard must sit in a footer at the card's bottom edge")
             let connect = try #require(descendants(card).compactMap { $0 as? NSButton }.first { $0.title == "Connect" })
             #expect(connect.convert(connect.bounds, to: nil).minY > footerFrame.maxY, "The footer sits below the sign-in form")
@@ -342,18 +342,18 @@ struct RemoteDesktopGroupLayoutTests {
             let footer = try #require(descendants(card).first { $0.accessibilityIdentifier() == "remote.card.footer" })
             let title = try #require(descendants(header).compactMap { $0 as? NSTextField }.first)
             let menuButton = try #require(descendants(header).compactMap { $0 as? NSButton }.first)
-            let statusLabel = try #require(descendants(footer).compactMap { $0 as? NSTextField }.first)
+            let statusLabel = try #require(descendants(footer).compactMap { $0 as? NSTextField }.first { $0 !== clipboard.label })
             let titleFrame = title.convert(title.alignmentRect(forFrame: title.bounds), to: card)
             let menuFrame = menuButton.convert(menuButton.bounds, to: card)
             let statusFrame = statusLabel.convert(statusLabel.alignmentRect(forFrame: statusLabel.bounds), to: card)
-            let clipboardFrame = clipboard.convert(clipboard.bounds, to: card)
+            let clipboardRowFrame = clipboard.row.convert(clipboard.row.bounds, to: card)
             #expect(abs(titleFrame.minX - PilotPageLayout.margin) < 1)
             #expect(abs(card.bounds.maxX - menuFrame.maxX - PilotPageLayout.controlGap) < 1)
             #expect(abs(statusFrame.minX - titleFrame.minX) < 1, "Connection status sits on the left of the footer")
-            #expect(abs(card.bounds.maxX - clipboardFrame.maxX - PilotPageLayout.margin) < 1, "Share clipboard sits on the right of the footer")
-            #expect(clipboardFrame.minX > statusFrame.maxX, "Share clipboard sits to the right of connection status")
+            #expect(abs(card.bounds.maxX - clipboardRowFrame.maxX - PilotPageLayout.margin) < 1, "Share clipboard sits on the right of the footer")
+            #expect(clipboardRowFrame.minX > statusFrame.maxX, "Share clipboard sits to the right of connection status")
             #expect(abs(header.frame.height - (max(24, 20 * RRUI.zoom) + 16)) < 1)
-            #expect(abs(footer.frame.height - 32 * RRUI.zoom) < 1)
+            #expect(abs(footer.frame.height - 38 * RRUI.zoom) < 1)
             #expect(body.frame.height > card.frame.height * 0.5, "Content, not the footer, absorbs the card's spare height")
             #expect(body.convert(body.bounds, to: nil).minY >= footer.convert(footer.bounds, to: nil).maxY - 1)
         }

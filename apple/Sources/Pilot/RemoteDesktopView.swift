@@ -402,7 +402,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
     private let automatic = RRSwitch("Connect automatically")
     private let highPerformance = RRSwitch("High Performance")
     private let dynamicMode = RRSwitch("Dynamic mode")
-    private let clipboard = RemoteTabStopCheckbox(checkboxWithTitle: "Share clipboard", target: nil, action: nil)
+    private let clipboard = RRSwitch("Share clipboard", compact: true)
     private let reconnect = RRButton("Reconnect", action: {})
     private weak var signInSymbol: NSImageView?
     private var viewer: RemoteDesktopViewer?
@@ -466,16 +466,17 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         dynamicMode.state = !isLive || VNCPreferences.isDynamicModeEnabled(id: connection.id) ? .on : .off
         clipboard.target = self
         clipboard.action = #selector(clipboardChanged)
+        clipboard.alwaysTabStop = true
         clipboard.toolTip = "⌘V types your Mac clipboard text into this computer. VNC servers that sync clipboards can also read and replace your Mac clipboard after a reconnect."
         clipboard.state = isLive && VNCPreferences.isClipboardRedirectionEnabled(id: connection.id) ? .on : .off
         reconnect.perform = { [weak self] in self?.reconnectSession() }
-        let footer = RRUI.stack([status, reconnect, RRUI.spacer(), clipboard], axis: .horizontal)
+        let footer = RRUI.stack([status, reconnect, RRUI.spacer(), clipboard.row], axis: .horizontal)
         footer.setAccessibilityIdentifier("remote.card.footer")
         footer.edgeInsets = NSEdgeInsets(top: 6, left: PilotPageLayout.margin, bottom: 6, right: PilotPageLayout.margin)
         content.setAccessibilityIdentifier("remote.card.content")
         let divider = NSBox()
         divider.boxType = .separator
-        let footerHeight = footer.heightAnchor.constraint(equalToConstant: 32 * RRUI.zoom)
+        let footerHeight = footer.heightAnchor.constraint(equalToConstant: 38 * RRUI.zoom)
         for section in [header, content, divider, footer] {
             section.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(section)
@@ -499,7 +500,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         ])
         zoomObservation = RRZoomObservation { [weak self] in
             headerHeight.constant = RemoteConnectionHeader.height
-            footerHeight.constant = 32 * RRUI.zoom
+            footerHeight.constant = 38 * RRUI.zoom
             if let self { RRUI.zoomControls(in: self.view) }
         }
         render()
@@ -776,12 +777,6 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         save.state = .on
         connect()
     }
-}
-
-/// A checkbox that is a Tab stop even when Keyboard Navigation is off.
-@MainActor
-private final class RemoteTabStopCheckbox: NSButton {
-    override var canBecomeKeyView: Bool { (isEnabled && !isHiddenOrHasHiddenAncestor) || super.canBecomeKeyView }
 }
 
 @MainActor
