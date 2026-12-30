@@ -61,6 +61,8 @@ enum AgentModelPickerAction: Equatable {
     case selectTab(AgentModelPickerState.Tab.Kind)
     case selectModel(agent: ChatAgent, modelID: String)
     case toggleFavorite(agent: ChatAgent, modelID: String)
+    /// `to` is the favorite's new position in the full list.
+    case moveFavorite(agent: ChatAgent, modelID: String, to: Int)
     case selectReasoning(String)
     case selectModelAndReasoning(agent: ChatAgent, model: String, level: String)
     case setFast(String)
@@ -126,6 +128,23 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
 
     private let listScroll = NSScrollView()
     private let listDocument = AgentModelPickerFlippedView()
+    /// A favorite following the pointer.
+    struct RowDrag {
+        /// The dragged row in `visibleRows`, which keeps its order until the drop.
+        let index: Int
+        /// The pointer's distance below the row's top edge.
+        let grab: CGFloat
+        /// The pointer in window coordinates.
+        var pointer: NSPoint
+        var y: CGFloat
+        /// Where the row lands when released.
+        var slot: Int
+    }
+    private(set) var rowDrag: RowDrag?
+    private var dragScroll: Task<Void, Never>?
+    let dragSurface = AgentChatSurfaceView(fill: .pickerRaised, border: .pickerHairline)
+    /// Top of the first model row in the list.
+    private var rowsTop: CGFloat = 0
     private(set) var effortCells: [[AgentModelEffortCell]] = []
     private var surface: AgentModelPickerSurfaceView { view as! AgentModelPickerSurfaceView }
     /// Hosts every control, inset from the surface by the popover's safe area.
@@ -170,6 +189,14 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         for subview in [searchField, listScroll, reasoningLabel, reasoningTitleLabel, fastToggle, modeButton] as [NSView] {
             root.addSubview(subview)
         }
+        dragSurface.isHidden = true
+        dragSurface.wantsLayer = true
+        let shadow = NSShadow()
+        shadow.shadowColor = .black.withAlphaComponent(0.3)
+        shadow.shadowBlurRadius = 8
+        shadow.shadowOffset = NSSize(width: 0, height: -2)
+        dragSurface.shadow = shadow
+        listDocument.addSubview(dragSurface)
         listDocument.addSubview(showMoreButton)
         listDocument.addSubview(emptyLabel)
         NotificationCenter.default.addObserver(self, selector: #selector(zoomChanged), name: .cockpitUIZoomDidChange, object: nil)
@@ -183,11 +210,19 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         view.window?.makeFirstResponder(searchField)
     }
 
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        endRowDrag()
+    }
+
     /// Applies new values. Search text always survives; highlight, scroll
-    /// position and Show more survive while the row identities are unchanged.
+    /// position and Show more survive while the row identities are unchanged
+    /// or favorites only changed order.
     func update(_ state: AgentModelPickerState) {
         guard state != self.state else { return }
-        let rowsChanged = state.rows.map(\.identity) != self.state.rows.map(\.identity) || state.selectedTab != self.state.selectedTab
+        let old = self.state.rows.map(\.identity), new = state.rows.map(\.identity)
+        let reordered = state.selectedTab == .favorites && old.count == new.count && Set(old) == Set(new)
+        let rowsChanged = state.selectedTab != self.state.selectedTab || (old != new && !reordered)
         let tabsChanged = state.tabs != self.state.tabs
         self.state = state
         guard isViewLoaded else { return }
@@ -294,24 +329,32 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             entries.append(.row(index))
         }
         groupLabels.forEach { $0.removeFromSuperview() }
-        // Same rows in the same order (a favorite toggled, a model selected,
+        // Same rows (a favorite toggled or moved, a model selected,
         // editability flipped): reconfigure in place so hover, the visible
         // star and VoiceOver focus survive. Anything else rebuilds.
+        reorderRowViews()
         let reusable = rowViews.map(\.row.identity) == visibleRows.map(\.identity)
             && rowViews.allSatisfy { $0.scale == metrics.scale }
         if reusable {
             for (index, view) in rowViews.enumerated() {
-                view.configure(row: visibleRows[index], enabled: isEnabled(visibleRows[index]))
+                view.configure(row: visibleRows[index], enabled: isEnabled(visibleRows[index]), reorderable: canReorder)
             }
         } else {
+            endRowDrag()
             rowViews.forEach { $0.removeFromSuperview() }
             hoveredIndex = nil
-            rowViews = visibleRows.enumerated().map { index, row in
-                let view = AgentModelPickerRowView(row: row, enabled: isEnabled(row), scale: metrics.scale)
+            rowViews = visibleRows.map { row in
+                let view = AgentModelPickerRowView(row: row, enabled: isEnabled(row), reorderable: canReorder, scale: metrics.scale)
+                // A moved favorite keeps its view, so its index is looked up.
+                let index = { [weak self, weak view] in self?.rowViews.firstIndex { $0 === view } }
                 view.callbacks = .init(
-                    select: { [weak self] in self?.select(rowAt: index) },
+                    select: { [weak self] in if let index = index() { self?.select(rowAt: index) } },
                     toggleFavorite: { [weak self] in self?.onAction(.toggleFavorite(agent: row.agent, modelID: row.modelID)) },
-                    hover: { [weak self] inside in self?.hover(index, inside: inside) }
+                    hover: { [weak self] inside in if let index = index() { self?.hover(index, inside: inside) } },
+                    beginDrag: { [weak self] grab in index().flatMap { self?.beginRowDrag(at: $0, grab: grab) } ?? false },
+                    drag: { [weak self] point in self?.dragRow(to: point) },
+                    drop: { [weak self] in self?.dropRow() },
+                    move: { [weak self] step in index().flatMap { self?.moveRow(at: $0, by: step) } ?? false }
                 )
                 listDocument.addSubview(view)
                 return view
@@ -335,6 +378,21 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             : state.selectedTab == .favorites ? "Star a model to keep it here" : "No models"
         AgentChatText.apply(emptyLabel, text: emptyText, font: AgentChatText.font(13), color: .textMuted)
         emptyLabel.isHidden = !visibleRows.isEmpty
+    }
+
+    /// Puts existing rows and their effort cells in the new order after a
+    /// favorite moved.
+    private func reorderRowViews() {
+        let old = rowViews.map(\.row.identity), new = visibleRows.map(\.identity)
+        guard old != new, old.count == new.count, Set(old).count == old.count, Set(old) == Set(new) else { return }
+        endRowDrag()
+        let sources = new.compactMap { old.firstIndex(of: $0) }
+        highlightedIndex = highlightedIndex.flatMap { sources.firstIndex(of: $0) }
+        if effortCells.count == rowViews.count { effortCells = sources.map { effortCells[$0] } }
+        rowViews = sources.map { rowViews[$0] }
+        // `render` marks the row now under the pointer.
+        rowViews.forEach { $0.setHovering(false) }
+        hoveredIndex = nil
     }
 
     private func renderReasoning() {
@@ -488,11 +546,13 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
                                      width: rowWidth - 16 * m.scale, height: height)
                 y += m.groupHeader
             case .row(let index):
-                rowViews[index].frame = NSRect(x: m.inset, y: y, width: rowWidth, height: m.row)
+                if index == 0 { rowsTop = y }
+                let rowY = draggedY(ofRow: index) ?? y
+                rowViews[index].frame = NSRect(x: m.inset, y: rowY, width: rowWidth, height: m.row)
                 rowViews[index].needsLayout = true
                 if effortCells.indices.contains(index) {
                     for (column, cell) in effortCells[index].enumerated() {
-                        cell.frame = NSRect(x: modelWidth + CGFloat(column) * step, y: y, width: step, height: m.row)
+                        cell.frame = NSRect(x: modelWidth + CGFloat(column) * step, y: rowY, width: step, height: m.row)
                     }
                 }
                 y += m.row
@@ -509,6 +569,9 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             y += m.row
         }
         listDocument.frame = NSRect(x: 0, y: 0, width: width, height: max(y + m.listTop, listScroll.contentSize.height))
+        if let rowDrag {
+            dragSurface.frame = NSRect(x: m.inset, y: rowDrag.y, width: listDocument.frame.width - 2 * m.inset, height: m.row)
+        }
     }
 
     // MARK: - Interaction
@@ -561,6 +624,7 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     }
 
     @objc private func scrollPositionChanged() {
+        guard rowDrag == nil else { return }
         if let old = hoveredIndex, rowViews.indices.contains(old) {
             rowViews[old].setHovering(false)
             if highlightedIndex == old { highlightedIndex = nil; applyHighlight() }
@@ -573,7 +637,7 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     /// so the row under a still pointer is marked hovered here.
     private func restoreHoverUnderPointer() {
         // Only when the pointer is really over this (visible) window.
-        guard hoveredIndex == nil, let window = view.window, window.isVisible,
+        guard rowDrag == nil, hoveredIndex == nil, let window = view.window, window.isVisible,
               NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == window.windowNumber else { return }
         let point = window.mouseLocationOutsideOfEventStream
         guard listScroll.bounds.contains(listScroll.convert(point, from: nil)),
@@ -591,7 +655,12 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         view.window?.makeFirstResponder(reasoningButtons[index])
     }
 
-    func dismiss() { onAction(.dismiss) }
+    /// Esc puts a dragged favorite back before it closes the picker.
+    func dismiss() {
+        guard rowDrag != nil else { onAction(.dismiss); return }
+        endRowDrag()
+        animateRows { layoutContent() }
+    }
 
     /// A clicked tab hands focus back to search so typing keeps filtering;
     /// a tab reached with the keyboard keeps focus for further navigation.
@@ -635,6 +704,134 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         railButtons.forEach { $0.removeFromSuperview() }
         railButtons = []
         render(rowsChanged: false)
+    }
+
+    // MARK: - Reordering favorites
+
+    /// Search results are a subset, so they have no position to drop at.
+    private var canReorder: Bool { state.selectedTab == .favorites && query.isEmpty && visibleRows.count > 1 }
+
+    /// The last visible slot `index` can move to. A hidden current model
+    /// borrows the last collapsed slot; a favorite dropped below it would
+    /// disappear under Show more.
+    private func lastSlot(for index: Int) -> Int {
+        let last = visibleRows.count - 1
+        let borrowed = state.rows[last].identity != visibleRows[last].identity
+        return borrowed && index != last ? last - 1 : last
+    }
+
+    /// Moves a favorite one place. Backs the VoiceOver actions.
+    func moveRow(at index: Int, by step: Int) -> Bool {
+        guard canReorder, visibleRows.indices.contains(index), (0...lastSlot(for: index)).contains(index + step) else { return false }
+        let row = visibleRows[index]
+        onAction(.moveFavorite(agent: row.agent, modelID: row.modelID, to: index + step))
+        return true
+    }
+
+    private func beginRowDrag(at index: Int, grab: CGFloat) -> Bool {
+        guard canReorder, rowDrag == nil else { return false }
+        let frame = rowViews[index].frame
+        rowDrag = RowDrag(index: index, grab: grab, pointer: listDocument.convert(NSPoint(x: frame.minX, y: frame.minY + grab), to: nil),
+                          y: frame.minY, slot: index)
+        liftRow(index, true)
+        layoutContent()
+        dragScroll = Task { [weak self] in
+            while (try? await Task.sleep(for: .milliseconds(16))) != nil, let self, rowDrag != nil { scrollDuringDrag() }
+        }
+        return true
+    }
+
+    private func dragRow(to pointer: NSPoint) {
+        guard var drag = rowDrag else { return }
+        let row = metrics.row
+        let bottom = rowsTop + CGFloat(lastSlot(for: drag.index)) * row
+        drag.pointer = pointer
+        drag.y = min(max(listDocument.convert(pointer, from: nil).y - drag.grab, rowsTop), bottom)
+        let slot = Int(((drag.y - rowsTop) / row).rounded())
+        let moved = slot != drag.slot
+        drag.slot = slot
+        rowDrag = drag
+        setY(drag.y, ofRow: drag.index)
+        dragSurface.setFrameOrigin(NSPoint(x: dragSurface.frame.minX, y: drag.y))
+        guard moved else { return }
+        animateRows {
+            for index in rowViews.indices where index != drag.index {
+                if let y = draggedY(ofRow: index) { setY(y, ofRow: index) }
+            }
+        }
+    }
+
+    private func dropRow() {
+        guard let drag = rowDrag else { return }
+        let row = visibleRows[drag.index]
+        endRowDrag()
+        if drag.slot != drag.index { onAction(.moveFavorite(agent: row.agent, modelID: row.modelID, to: drag.slot)) }
+        // Settle from the release point into the place the new state gives it.
+        if let index = visibleRows.firstIndex(where: { $0.identity == row.identity }) { setY(drag.y, ofRow: index) }
+        animateRows { layoutContent() }
+        restoreHoverUnderPointer()
+    }
+
+    /// Stops the drag without moving anything; the next layout restores the rows.
+    private func endRowDrag() {
+        guard let drag = rowDrag else { return }
+        dragScroll?.cancel()
+        dragScroll = nil
+        rowDrag = nil
+        liftRow(drag.index, false)
+    }
+
+    /// Draws the dragged row and its effort cells above the rows they pass.
+    private func liftRow(_ index: Int, _ lifted: Bool) {
+        dragSurface.isHidden = !lifted
+        dragSurface.layer?.zPosition = 1
+        for view in viewsOfRow(index) {
+            view.wantsLayer = true
+            view.layer?.zPosition = lifted ? 2 : 0
+        }
+    }
+
+    private func viewsOfRow(_ index: Int) -> [NSView] {
+        (rowViews.indices.contains(index) ? [rowViews[index]] : []) + (effortCells.indices.contains(index) ? effortCells[index] : [])
+    }
+
+    private func setY(_ y: CGFloat, ofRow index: Int) {
+        for view in viewsOfRow(index) { view.setFrameOrigin(NSPoint(x: view.frame.minX, y: y)) }
+    }
+
+    /// During a drag the dragged row follows the pointer and the rows it
+    /// passed shift one place. nil when nothing is dragged.
+    private func draggedY(ofRow index: Int) -> CGFloat? {
+        guard let drag = rowDrag else { return nil }
+        if index == drag.index { return drag.y }
+        var slot = index
+        if index > drag.index, index <= drag.slot { slot -= 1 }
+        if index < drag.index, index >= drag.slot { slot += 1 }
+        return rowsTop + CGFloat(slot) * metrics.row
+    }
+
+    private func animateRows(_ changes: () -> Void) {
+        NSAnimationContext.runAnimationGroup { context in
+            let animates = view.window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            context.duration = animates ? 0.18 : 0
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.allowsImplicitAnimation = animates
+            changes()
+        }
+    }
+
+    /// Scrolls a long list while the pointer is held near its top or bottom.
+    private func scrollDuringDrag() {
+        guard let rowDrag else { return }
+        let clip = listScroll.contentView
+        let pointer = clip.convert(rowDrag.pointer, from: nil).y
+        let edge = metrics.row / 2
+        let past = pointer - min(max(pointer, clip.bounds.minY + edge), clip.bounds.maxY - edge)
+        let y = min(max(clip.bounds.minY + min(max(past / 4, -8), 8), 0), listDocument.frame.height - clip.bounds.height)
+        guard past != 0, y != clip.bounds.minY else { return }
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+        listScroll.reflectScrolledClipView(clip)
+        dragRow(to: rowDrag.pointer)
     }
 
     // MARK: - Keyboard

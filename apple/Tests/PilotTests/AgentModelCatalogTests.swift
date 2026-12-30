@@ -109,6 +109,27 @@ struct AgentModelCatalogTests {
     }
 
     @Test
+    func aMovedFavoriteKeepsItsPlaceAndNewOnesGoLast() throws {
+        let (catalog, done) = try makeCatalog()
+        defer { done() }
+        let all = ["a", "b", "c", "d"].map { AgentModelCatalog.Favorite(agent: .codex, modelID: $0) }
+        for favorite in all { catalog.addFavorite(favorite) }
+        func order() -> String { AgentModelCatalog(defaults: catalog.defaults).favorites().map(\.modelID).joined() }
+        catalog.moveFavorite(all[0], to: 2)
+        #expect(order() == "bcad")
+        catalog.moveFavorite(all[3], to: 0)
+        #expect(order() == "dbca")
+        catalog.moveFavorite(all[1], to: 99)
+        #expect(order() == "dcab")
+        catalog.moveFavorite(all[1], to: -1)
+        #expect(order() == "bdca")
+        catalog.moveFavorite(.init(agent: .claude, modelID: "a"), to: 0)
+        #expect(order() == "bdca", "A model that is not a favorite is not added")
+        catalog.addFavorite(.init(agent: .claude, modelID: "e"))
+        #expect(order() == "bdcae")
+    }
+
+    @Test
     func favoritesUseCachedNamesAndFallBackToTheID() throws {
         let (catalog, done) = try makeCatalog()
         defer { done() }

@@ -411,6 +411,24 @@ struct AgentModelPickerIntegrationTests {
         try await harness.waitUntil { picker.trigger.agent == .codex && picker.trigger.label.stringValue == "6 Luna Low" }
     }
 
+    @Test("A moved favorite is saved and shown in its new place without selecting it")
+    func reorderFavorites() async throws {
+        let harness = try Harness(.claude)
+        defer { harness.close() }
+        try await harness.waitUntil { harness.session.phase == .ready }
+        harness.layout()
+        let catalog = AgentModelCatalog(defaults: harness.defaults)
+        for id in ["a", "b", "c"] { catalog.addFavorite(.init(agent: .codex, modelID: id)) }
+        let picker = harness.controller.modelPicker
+        picker.show()
+        let view = try #require(picker.picker)
+        picker.handle(.selectTab(.favorites))
+        #expect(view.moveRow(at: 2, by: -1))
+        #expect(view.visibleRows.map(\.modelID) == ["a", "c", "b"] && view.rowViews.map(\.row.modelID) == ["a", "c", "b"])
+        #expect(catalog.favorites().map(\.modelID) == ["a", "c", "b"])
+        #expect(picker.isShown && harness.session.agent == .claude)
+    }
+
     @Test("The Gemini tab switches to Antigravity and selects the advertised model and thought level")
     func selectGemini() async throws {
         let harness = try Harness(.claude)

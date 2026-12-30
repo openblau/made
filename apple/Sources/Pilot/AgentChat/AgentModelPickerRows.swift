@@ -272,13 +272,21 @@ private final class AgentModelSelectionSheen: NSView {
 // MARK: - Model row
 
 /// `{brand} {name} {✓}` … `{☆}`. Hover reveals the favorite toggle;
-/// the context menu adds or removes the favorite.
+/// the context menu adds or removes the favorite. A reorderable row can be
+/// dragged, or moved with its VoiceOver actions.
 @MainActor
 final class AgentModelPickerRowView: NSView {
     struct Callbacks {
         var select: () -> Void = {}
         var toggleFavorite: () -> Void = {}
         var hover: (Bool) -> Void = { _ in }
+        /// Starts a drag that grabbed the row this far below its top edge.
+        var beginDrag: (CGFloat) -> Bool = { _ in false }
+        /// The pointer moved, in window coordinates.
+        var drag: (NSPoint) -> Void = { _ in }
+        var drop: () -> Void = {}
+        /// Moves the row up (-1) or down (1); false at the end of the list.
+        var move: (Int) -> Bool = { _ in false }
     }
 
     private(set) var row: AgentModelPickerState.Row
@@ -289,10 +297,14 @@ final class AgentModelPickerRowView: NSView {
     private(set) var isHovered = false
     private(set) var isHighlighted = false
     private(set) var enabled: Bool
+    private(set) var isReorderable = false
+    /// True from the first drag movement until the button is released.
+    private(set) var isDragging = false { didSet { if oldValue != isDragging { needsDisplay = true } } }
+    private var pressPoint: NSPoint?
     let scale: CGFloat
     var callbacks = Callbacks()
 
-    init(row: AgentModelPickerState.Row, enabled: Bool, scale: CGFloat) {
+    init(row: AgentModelPickerState.Row, enabled: Bool, reorderable: Bool, scale: CGFloat) {
         self.row = row
         self.enabled = enabled
         self.scale = scale
@@ -314,16 +326,17 @@ final class AgentModelPickerRowView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityIdentifier("agent-model-picker.row")
-        configure(row: row, enabled: enabled)
+        configure(row: row, enabled: enabled, reorderable: reorderable)
     }
 
     required init?(coder: NSCoder) { nil }
 
     /// Applies new values for the same model (favorite, current, enabled)
     /// without replacing the view, so hover and focus survive.
-    func configure(row: AgentModelPickerState.Row, enabled: Bool) {
+    func configure(row: AgentModelPickerState.Row, enabled: Bool, reorderable: Bool) {
         self.row = row
         self.enabled = enabled
+        isReorderable = reorderable
         AgentChatText.apply(nameLabel, text: row.name, font: AgentChatText.font(15),
                             color: row.isPlaceholder ? .textMuted : .textPrimary)
         check.isHidden = !row.isCurrent
@@ -334,10 +347,16 @@ final class AgentModelPickerRowView: NSView {
         setAccessibilityLabel(row.isCurrent ? "\(row.name), current" : row.name)
         setAccessibilityHelp(enabled ? row.detail : row.disabledReason ?? row.detail)
         setAccessibilityEnabled(enabled)
-        setAccessibilityCustomActions(row.isPlaceholder ? [] : [NSAccessibilityCustomAction(name: favoriteTitle) { [weak self] in
+        var actions = row.isPlaceholder ? [] : [NSAccessibilityCustomAction(name: favoriteTitle) { [weak self] in
             self?.callbacks.toggleFavorite()
             return true
-        }])
+        }]
+        if reorderable {
+            actions += [("Move Up", -1), ("Move Down", 1)].map { name, step in
+                NSAccessibilityCustomAction(name: name) { [weak self] in self?.callbacks.move(step) ?? false }
+            }
+        }
+        setAccessibilityCustomActions(actions)
         needsLayout = true
         needsDisplay = true
     }
@@ -390,7 +409,8 @@ final class AgentModelPickerRowView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard (isHighlighted || isHovered) && enabled else { return }
+        // A dragged row sits on the picker's raised drag surface instead.
+        guard (isHighlighted || isHovered) && enabled && !isDragging else { return }
         AgentModelPickerDrawing.highlight.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
     }
@@ -419,9 +439,25 @@ final class AgentModelPickerRowView: NSView {
         callbacks.hover(false)
     }
 
-    override func mouseDown(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) { pressPoint = convert(event.locationInWindow, from: nil) }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isReorderable || isDragging, let pressPoint else { return }
+        if !isDragging {
+            let point = convert(event.locationInWindow, from: nil)
+            guard hypot(point.x - pressPoint.x, point.y - pressPoint.y) >= 4, callbacks.beginDrag(pressPoint.y) else { return }
+            isDragging = true
+        }
+        callbacks.drag(event.locationInWindow)
+    }
 
     override func mouseUp(with event: NSEvent) {
+        pressPoint = nil
+        if isDragging {
+            isDragging = false
+            callbacks.drop()
+            return
+        }
         guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
         press()
     }
