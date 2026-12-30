@@ -364,6 +364,99 @@ struct DroneMultiPathTests {
         #expect(enrolledConn.routeSnapshot?.interfaceType == .loopback)
     }
 
+    @Test("DroneLANTransportFactory falls back to <=32 capabilities for legacy droned peers while preserving full capabilities for modern peers")
+    @MainActor
+    func factoryFallsBackToLegacyCapabilitiesAgainstLegacy32CapWorker() async throws {
+        let storage = MultiPathMemoryStorage()
+        let controllerIdentity = DroneIdentityStore(role: .controller, storage: storage)
+        let controllerPairings = DronePairingStore(role: .controller, storage: storage)
+        let controllerKey = try controllerIdentity.loadOrCreate()
+
+        // 1. Simulate a legacy Drone 0.0.8 droned that strictly rejects DroneHello with >32 capabilities.
+        let legacyWorkerKey = Curve25519.KeyAgreement.PrivateKey()
+        let legacyPeerID = DronePeerID()
+        try controllerPairings.approve(legacyWorkerKey.publicKey, for: legacyPeerID, replacing: nil)
+
+        let legacyWorkerCaps = ["binary.v1", "fleet.v1", "pipe.v1", "pipe.v2", "terminal.v1", "tools.v1"]
+        let legacyServer = try LegacyCap32DroneListener(
+            workerKey: legacyWorkerKey,
+            allowedController: controllerKey.publicKey,
+            workerCapabilities: legacyWorkerCaps
+        )
+        defer { legacyServer.stop() }
+        #expect(await waitUntil { legacyServer.listeningPort != nil })
+        let legacyPort = try #require(legacyServer.listeningPort)
+
+        let transport = DroneLANTransport(
+            role: .controller,
+            identityStore: controllerIdentity,
+            pairingStore: controllerPairings,
+            connectTimeout: 2,
+            tailscaleHintProvider: nil
+        )
+        let factory = DroneLANTransportFactory(
+            transport: transport,
+            identityStore: controllerIdentity,
+            pairingStore: controllerPairings
+        )
+
+        let legacyConn = try await factory.connect(DroneTransportRequest(
+            droneID: legacyPeerID.rawValue,
+            endpoint: .hostPort(host: "127.0.0.1", port: legacyPort),
+            expectedIdentityFingerprint: legacyWorkerKey.publicKey.rawRepresentation.base64EncodedString(),
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+        ))
+        defer { legacyConn.close() }
+
+        #expect(legacyConn.peer.hello.selectedVersion == 1)
+        #expect(legacyConn.peer.hello.capabilities == legacyWorkerCaps)
+        let observedCounts = legacyServer.observedCapabilityCounts
+        #expect(observedCounts.count == 2)
+        #expect(observedCounts[0] > DroneLimits.legacyMaxCapabilities)
+        #expect(observedCounts[1] <= DroneLimits.legacyMaxCapabilities)
+
+        // 2. Modern worker (maxCapabilities = 64) succeeds on the first attempt with full capabilities.
+        let modernStorage = MultiPathMemoryStorage()
+        let modernIdentity = DroneIdentityStore(role: .worker, storage: modernStorage)
+        let modernPairings = DronePairingStore(role: .worker, storage: modernStorage)
+        let modernWorkerKey = try modernIdentity.loadOrCreate()
+        let controllerID = try controllerIdentity.loadOrCreatePeerID()
+        try modernPairings.approve(controllerKey.publicKey, for: controllerID, replacing: nil)
+
+        let modernPeerID = DronePeerID()
+        try controllerPairings.approve(modernWorkerKey.publicKey, for: modernPeerID, replacing: nil)
+
+        let modernWorker = DroneLANTransport(
+            role: .worker,
+            identityStore: modernIdentity,
+            pairingStore: modernPairings,
+            tailscaleHintProvider: nil
+        )
+        let modernPortBox = LockedBox<UInt16?>(nil)
+        modernWorker.onEvent = { event in
+            if case .listening(let port) = event { modernPortBox.set(port) }
+        }
+        modernWorker.startListening()
+        defer { modernWorker.stop() }
+        #expect(await waitUntil { modernPortBox.get() != nil })
+        let modernPort = try #require(modernPortBox.get())
+
+        let modernConn = try await factory.connect(DroneTransportRequest(
+            droneID: modernPeerID.rawValue,
+            endpoint: .hostPort(host: "127.0.0.1", port: modernPort),
+            expectedIdentityFingerprint: modernWorkerKey.publicKey.rawRepresentation.base64EncodedString(),
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+        ))
+        defer { modernConn.close() }
+
+        #expect(modernConn.peer.hello.capabilities.contains(DroneProtocol.flowV2Capability))
+        #expect(modernConn.peer.hello.capabilities.contains(DroneProtocol.transferV2Capability))
+        #expect(modernConn.peer.hello.capabilities.contains(DroneProtocol.execV1Capability))
+        #if os(macOS)
+        #expect(modernConn.peer.hello.capabilities.contains(DroneProtocol.displayV1Capability))
+        #endif
+    }
+
     @Test("Post-wake 2s Tailscale connection hedging recovers from blackholed first attempt and stays off for fast or LAN routes")
     @MainActor
     func postWakeTailscaleConnectionHedging() async throws {
@@ -760,5 +853,99 @@ private final class MultiPathFakeConnection: DroneConnection, @unchecked Sendabl
             return receiver
         }
         pending?.resume(throwing: DroneTransportError.disconnected)
+    }
+}
+
+private final class LegacyCap32DroneListener: @unchecked Sendable {
+    private let workerKey: Curve25519.KeyAgreement.PrivateKey
+    private let allowedController: Curve25519.KeyAgreement.PublicKey
+    private let workerCapabilities: [String]
+    private let queue = DispatchQueue(label: "test.legacy-cap32-drone")
+    private let lock = NSLock()
+    private let listener: NWListener
+    private var port: UInt16?
+    private var capabilityCounts: [Int] = []
+    private var activeConnections: [NWConnection] = []
+
+    var listeningPort: UInt16? { lock.withLock { port } }
+    var observedCapabilityCounts: [Int] { lock.withLock { capabilityCounts } }
+
+    init(
+        workerKey: Curve25519.KeyAgreement.PrivateKey,
+        allowedController: Curve25519.KeyAgreement.PublicKey,
+        workerCapabilities: [String]
+    ) throws {
+        self.workerKey = workerKey
+        self.allowedController = allowedController
+        self.workerCapabilities = workerCapabilities
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        self.listener = try NWListener(using: params)
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self, case .ready = state, let bound = self.listener.port?.rawValue else { return }
+            self.lock.withLock { self.port = bound }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.handle(connection)
+        }
+        listener.start(queue: queue)
+    }
+
+    func stop() {
+        listener.cancel()
+        let conns = lock.withLock { () -> [NWConnection] in
+            let copy = activeConnections
+            activeConnections.removeAll()
+            return copy
+        }
+        for connection in conns {
+            connection.cancel()
+        }
+    }
+
+    private func handle(_ connection: NWConnection) {
+        lock.withLock { activeConnections.append(connection) }
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: DroneWire.headerSize, maximumLength: DroneWire.headerSize) { [weak self] header, _, _, error in
+            guard let self, error == nil, let header, header.count == DroneWire.headerSize,
+                  let length = try? DroneWire.payloadLength(header)
+            else {
+                connection.cancel()
+                return
+            }
+            connection.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] payload, _, _, error in
+                guard let self, error == nil, let payload, payload.count == length else {
+                    connection.cancel()
+                    return
+                }
+                do {
+                    let responder = try NoiseIK.Responder.receive(
+                        staticKey: self.workerKey,
+                        message: payload,
+                        allowedInitiators: [self.allowedController]
+                    )
+                    let peerHello = try DroneProtocolCodec.decodeHello(responder.initiatorPayload)
+                    self.lock.withLock { self.capabilityCounts.append(peerHello.capabilities.count) }
+                    // Simulate legacy Drone 0.0.8 DroneHello.validate() maxCapabilities == 32.
+                    guard peerHello.capabilities.count <= DroneLimits.legacyMaxCapabilities else {
+                        connection.cancel()
+                        return
+                    }
+                    let negotiated = self.workerCapabilities.filter { peerHello.capabilities.contains($0) }.sorted()
+                    let replyHello = DroneHello(
+                        supportedVersions: [DroneLimits.protocolVersion],
+                        capabilities: negotiated,
+                        selectedVersion: DroneLimits.protocolVersion
+                    )
+                    let response = try responder.respond(payload: DroneProtocolCodec.encodeHello(replyHello))
+                    let framed = try DroneWire.frame(response.message)
+                    connection.send(content: framed, completion: .contentProcessed { sendError in
+                        if sendError != nil { connection.cancel() }
+                    })
+                } catch {
+                    connection.cancel()
+                }
+            }
+        }
     }
 }

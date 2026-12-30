@@ -848,6 +848,87 @@ final class DroneProtocolTests: XCTestCase {
         XCTAssertThrowsError(try DroneProtocolCodec.decodeNegotiated(badAckFlags, allowBinary: true, allowControl: true))
     }
 
+    func testLegacyCapabilityFallbackRespects32CapabilityCeilingAndWorkerReplyLimit() throws {
+        let legacy = DroneProtocol.legacyCompatibleCapabilities
+        XCTAssertFalse(legacy.isEmpty)
+        XCTAssertLessThanOrEqual(legacy.count, DroneLimits.legacyMaxCapabilities)
+        XCTAssertEqual(Set(legacy).count, legacy.count)
+        XCTAssertTrue(Set(legacy).isSubset(of: Set(DroneProtocol.supportedCapabilities)))
+
+        var modernHello = DroneHello(
+            capabilities: DroneProtocol.supportedCapabilities,
+            displayName: "Pilot Controller"
+        )
+        modernHello.pqc = true
+        modernHello.resumeToken = Data(repeating: 7, count: 32)
+        let fallback = try XCTUnwrap(modernHello.legacyCapabilityFallback())
+        XCTAssertLessThanOrEqual(fallback.capabilities.count, DroneLimits.legacyMaxCapabilities)
+        XCTAssertTrue(fallback.capabilities.contains("terminal.v1"))
+        XCTAssertTrue(fallback.capabilities.contains("binary.v1"))
+        XCTAssertTrue(fallback.capabilities.contains("fleet.v1"))
+        XCTAssertTrue(fallback.capabilities.contains("pipe.v1"))
+        XCTAssertTrue(fallback.capabilities.contains("pipe.v2"))
+        XCTAssertTrue(fallback.capabilities.contains("tools.v1"))
+        XCTAssertTrue(fallback.capabilities.contains("flow.v1"))
+        XCTAssertTrue(fallback.capabilities.contains("transfer.v1"))
+        XCTAssertFalse(fallback.capabilities.contains(DroneProtocol.flowV2Capability))
+        XCTAssertFalse(fallback.capabilities.contains(DroneProtocol.transferV2Capability))
+        XCTAssertFalse(fallback.capabilities.contains(DroneProtocol.displayV1Capability))
+        XCTAssertFalse(fallback.capabilities.contains(DroneProtocol.execV1Capability))
+        XCTAssertFalse(fallback.capabilities.contains(DroneProtocol.syncCleanCapability))
+        XCTAssertEqual(fallback.displayName, "Pilot Controller")
+        XCTAssertEqual(fallback.pqc, true)
+        XCTAssertEqual(fallback.resumeToken, Data(repeating: 7, count: 32))
+        XCTAssertNoThrow(try fallback.validate())
+
+        // Hellos already within the legacy 32-capability ceiling do not produce a fallback.
+        XCTAssertNil(DroneHello(capabilities: legacy).legacyCapabilityFallback())
+        XCTAssertNil(DroneHello(capabilities: ["terminal.v1", "binary.v1"]).legacyCapabilityFallback())
+
+        // A modern worker replying to a legacy controller caps worker-advertised additions to 32.
+        let workerKey = Curve25519.KeyAgreement.PrivateKey()
+        let controllerKey = Curve25519.KeyAgreement.PrivateKey()
+        let workerCaps = DroneProtocol.supportedCapabilities + [
+            DroneProtocol.agentCapability,
+            "harness:claude-code",
+            "harness:codex",
+            "harness:gemini",
+            "harness:opencode",
+            "harness:pi",
+            "harness:amp",
+        ]
+        let legacyOffer = DroneHello(capabilities: legacy)
+        let legacyStart = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: legacyOffer
+        )
+        let legacyAccepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: legacyStart.message,
+            hello: DroneHello(capabilities: workerCaps)
+        )
+        let legacyReply = try legacyStart.pending.receive(legacyAccepted.response).peerHello
+        XCTAssertLessThanOrEqual(legacyReply.capabilities.count, DroneLimits.legacyMaxCapabilities)
+
+        let modernStart = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+        )
+        let modernAccepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: modernStart.message,
+            hello: DroneHello(capabilities: workerCaps)
+        )
+        let modernReply = try modernStart.pending.receive(modernAccepted.response).peerHello
+        XCTAssertGreaterThan(modernReply.capabilities.count, DroneLimits.legacyMaxCapabilities)
+        XCTAssertTrue(modernReply.capabilities.contains(DroneProtocol.flowV2Capability))
+        XCTAssertTrue(modernReply.capabilities.contains(DroneProtocol.transferV2Capability))
+    }
+
     private func createdResponse(for request: DroneEnvelope) -> DroneEnvelope {
         DroneEnvelope(
             kind: .created,
