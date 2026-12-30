@@ -32,8 +32,7 @@ final class NotesViewController: NSViewController, PilotPanePresenting, PilotPag
     var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return toolbarActions }
     /// Titles shown by the tab control, keyed by note.
     private var tabTitles: [UUID: String] = [:]
-    /// The same Liquid Glass tab control as the Remote Desktop groups:
-    /// right-click a tab to rename, reorder, or close its note.
+    /// Drag to reorder, or right-click to rename, move, or close a note.
     private lazy var tabControl = PilotSegmentedControl<UUID>(
         "Notes", selection: UUID(), options: [],
         title: { [weak self] id in self?.tabTitles[id] ?? "" },
@@ -69,7 +68,17 @@ final class NotesViewController: NSViewController, PilotPanePresenting, PilotPag
         tabControl.setAccessibilityIdentifier("notes.tabs")
         tabControl.onClose = { [weak self] id in self?.closeNote(id) }
         tabControl.menuItems = { [weak self] id in self?.tabMenuItems(id) ?? [] }
-        canvas.setTabControl(tabControl)
+        canvas.tabDocument.install(tabControl) { [weak self] id, before in
+            guard let self else { return }
+            if let before {
+                store.moveNote(id, before: before)
+            } else {
+                store.moveNoteToEnd(id)
+            }
+            refresh()
+            canvas.layoutSubtreeIfNeeded()
+            canvas.scrollTabToVisible(tabControl.options.firstIndex(of: id))
+        }
         canvas.emptyCreateButton.target = self
         canvas.emptyCreateButton.action = #selector(addNote)
         wordWrapPopup.applyPilotGlassStyle()
@@ -625,14 +634,14 @@ private final class LocalEditSuppression: @unchecked Sendable {
 
 private final class NotesCanvasView: NSView {
     let tabScroll = NSScrollView()
-    let tabDocument = NotesFlippedView()
+    let tabDocument = NotesTabStrip()
     let newNoteButton = NSButton(title: "+", target: nil, action: nil)
     let editorContainer = RRBackgroundView()
     let emptyLabel = NSTextField(labelWithString: "No Note")
     let emptyCreateButton = NSButton(title: "New Note", target: nil, action: nil)
     let toast = NSVisualEffectView()
     let toastLabel = NSTextField(labelWithString: "✓ Copied")
-    private weak var tabControl: NSView?
+    private var tabControl: NSView? { tabDocument.tabs }
     private var tabTitles: [String] = []
     private weak var editor: NSView?
     private var zoom = 1.0
@@ -678,13 +687,6 @@ private final class NotesCanvasView: NSView {
     required init?(coder: NSCoder) { nil }
 
     @objc private func scrollerStyleChanged() { needsLayout = true }
-
-    func setTabControl(_ control: NSView) {
-        tabControl?.removeFromSuperview()
-        tabControl = control
-        tabDocument.addSubview(control)
-        needsLayout = true
-    }
 
     /// Equal-width segments sized for the longest title, so a long strip
     /// scrolls instead of truncating every tab.
@@ -777,6 +779,114 @@ private final class NotesCanvasView: NSView {
     }
 }
 
-private final class NotesFlippedView: NSView {
+/// The scroll document owns the drop target, including the blank space after
+/// the last segment. Only the originating strip can accept a note drag.
+final class NotesTabStrip: NSView, NSDraggingSource {
+    private static let dragType = NSPasteboard.PasteboardType("app.blau.pilot.note-tab")
+    private(set) weak var tabs: PilotSegmentedControl<UUID>?
+    private var onMove: ((UUID, UUID?) -> Void)?
+    private let marker = NSView()
+
     override var isFlipped: Bool { true }
+
+    func install(_ tabs: PilotSegmentedControl<UUID>, onMove: @escaping (UUID, UUID?) -> Void) {
+        self.tabs?.removeFromSuperview()
+        self.tabs = tabs
+        self.onMove = onMove
+        addSubview(tabs)
+        tabs.control.onSegmentDrag = { [weak self] index, event in
+            guard let self, let item = draggingItem(for: index) else { return }
+            beginDraggingSession(with: [item], event: event, source: self)
+        }
+        registerForDraggedTypes([Self.dragType])
+        marker.wantsLayer = true
+        marker.layer?.cornerRadius = 1.5
+    }
+
+    func draggingItem(for index: Int) -> NSDraggingItem? {
+        guard let tabs, tabs.options.indices.contains(index), tabs.options.count > 1 else { return nil }
+        let width = tabs.frame.width / CGFloat(tabs.options.count)
+        let frame = NSRect(x: tabs.frame.minX + CGFloat(index) * width, y: tabs.frame.minY,
+                           width: width, height: tabs.frame.height)
+        // Glass snapshots can omit the label. Use the already masked title
+        // for the preview and put only the stable ID on the drag pasteboard.
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
+        let label = NSAttributedString(string: tabs.control.label(forSegment: index) ?? "", attributes: [
+            .font: tabs.control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: style,
+        ])
+        let image = NSImage(size: frame.size, flipped: false) { bounds in
+            let pill = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1),
+                                    xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+            NSColor.windowBackgroundColor.setFill()
+            pill.fill()
+            NSColor.separatorColor.setStroke()
+            pill.stroke()
+            label.draw(in: bounds.insetBy(dx: 12, dy: (bounds.height - ceil(label.size().height)) / 2))
+            return true
+        }
+        let payload = NSPasteboardItem()
+        payload.setString(tabs.options[index].uuidString, forType: Self.dragType)
+        let item = NSDraggingItem(pasteboardWriter: payload)
+        item.setDraggingFrame(frame, contents: image)
+        return item
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+
+    private func draggedID(_ sender: NSDraggingInfo) -> UUID? {
+        guard sender.draggingSource as? NotesTabStrip === self,
+              let value = sender.draggingPasteboard.string(forType: Self.dragType) else { return nil }
+        return UUID(uuidString: value)
+    }
+
+    /// Nearest gap in the original order. Both gaps next to the dragged tab
+    /// leave it in place. A tie at another tab's center moves past that tab.
+    private func insertion(_ id: UUID, at x: CGFloat) -> (index: Int, x: CGFloat)? {
+        guard let tabs, let source = tabs.options.firstIndex(of: id), tabs.frame.width > 0 else { return nil }
+        let width = tabs.frame.width / CGFloat(tabs.options.count)
+        let position = (x - tabs.frame.minX) / width
+        let gap = source + Int((position - CGFloat(source)).rounded())
+        let index = min(max(0, gap), tabs.options.count)
+        guard index != source, index != source + 1 else { return nil }
+        return (index, tabs.frame.minX + CGFloat(index) * width)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let id = draggedID(sender), let tabs else { return [] }
+        let point = convert(sender.draggingLocation, from: nil)
+        let visible = visibleRect
+        let edge = min(24, visible.width / 4)
+        if point.x < visible.minX + edge || point.x > visible.maxX - edge {
+            let delta: CGFloat = point.x < visible.midX ? -12 : 12
+            scrollToVisible(visible.offsetBy(dx: delta, dy: 0))
+        }
+        guard let gap = insertion(id, at: convert(sender.draggingLocation, from: nil).x) else {
+            marker.removeFromSuperview()
+            return []
+        }
+        if marker.superview == nil { addSubview(marker) }
+        marker.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        marker.frame = NSRect(x: min(max(0, gap.x - 1.5), bounds.width - 3),
+                              y: tabs.frame.minY, width: 3, height: tabs.frame.height)
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) { marker.removeFromSuperview() }
+    override func draggingEnded(_ sender: NSDraggingInfo) { marker.removeFromSuperview() }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        marker.removeFromSuperview()
+        guard let id = draggedID(sender), let tabs, let onMove,
+              let gap = insertion(id, at: convert(sender.draggingLocation, from: nil).x) else { return false }
+        onMove(id, gap.index < tabs.options.count ? tabs.options[gap.index] : nil)
+        return true
+    }
 }

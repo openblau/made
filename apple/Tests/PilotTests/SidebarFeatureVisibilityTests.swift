@@ -254,7 +254,7 @@ struct SidebarFeatureVisibilityTests {
             defer { window.orderOut(nil); window.close() }
             let search = try #require(descendants(controller.view).compactMap { $0 as? NSSearchField }.first)
             let sections = try #require(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
-            #expect(sections.numberOfRows == 4)
+            #expect(sections.numberOfRows == 5)
             search.stringValue = "agentic"
             controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
             #expect(sections.numberOfRows == 1)
@@ -265,7 +265,7 @@ struct SidebarFeatureVisibilityTests {
             #expect(page.state == .off)
             search.stringValue = ""
             controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
-            #expect(sections.numberOfRows == 4)
+            #expect(sections.numberOfRows == 5)
             // The search field sits in the toolbar row, to the right of the
             // sidebar, and centers on the page title's line.
             controller.view.layoutSubtreeIfNeeded()

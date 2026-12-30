@@ -45,12 +45,16 @@ extension NSButton {
 @MainActor
 final class PilotNativeSegmentedControl: NSSegmentedControl {
     var onDrop: ((NSPasteboard, Int) -> Bool)?
-    /// When false, a click selects its segment on mouse-down instead of
-    /// running AppKit's press tracking. That tracking lifts the pressed glass
-    /// pill from 16pt to 26pt, past a small control's 20pt bounds, so the
+    /// Reorderable tabs defer selection until mouse-up so dragging an inactive
+    /// tab leaves the current editor and its selection alone.
+    var onSegmentDrag: ((Int, NSEvent) -> Void)?
+    private var pendingPress: (segment: Int, event: NSEvent)?
+    /// When false, handle clicks without AppKit's press tracking.
+    /// That tracking lifts the pressed glass pill from 16pt to 26pt,
+    /// past a small control's 20pt bounds, so the
     /// control appears to change height on every click. The pill still
     /// slides to its new segment. Opt-out only: it bypasses press-and-hold
-    /// segment menus and drags that start on the control.
+    /// segment menus.
     var liftsOnPress = true
     var showsCloseButton = false
     var isCloseHovering = false
@@ -102,11 +106,37 @@ final class PilotNativeSegmentedControl: NSSegmentedControl {
     }
 
     override func mouseDown(with event: NSEvent) {
+        pendingPress = nil
         guard !liftsOnPress else { return super.mouseDown(with: event) }
         guard isEnabled, segmentCount > 0, bounds.width > 0 else { return }
         let location = convert(event.locationInWindow, from: nil)
         let segment = min(max(0, Int(location.x * CGFloat(segmentCount) / bounds.width)), segmentCount - 1)
-        guard isEnabled(forSegment: segment), segment != selectedSegment else { return }
+        guard isEnabled(forSegment: segment) else { return }
+        if onSegmentDrag != nil, segmentCount > 1 {
+            pendingPress = (segment, event)
+        } else {
+            selectSegment(segment)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let press = pendingPress else { return super.mouseDragged(with: event) }
+        let start = press.event.locationInWindow
+        let point = event.locationInWindow
+        guard hypot(point.x - start.x, point.y - start.y) >= 4 else { return }
+        pendingPress = nil
+        onSegmentDrag?(press.segment, press.event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let press = pendingPress else { return super.mouseUp(with: event) }
+        pendingPress = nil
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        selectSegment(press.segment)
+    }
+
+    private func selectSegment(_ segment: Int) {
+        guard isEnabled, segment < segmentCount, isEnabled(forSegment: segment), segment != selectedSegment else { return }
         // Implicit animation keeps the glass pill's slide between segments.
         NSAnimationContext.runAnimationGroup { context in
             context.allowsImplicitAnimation = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

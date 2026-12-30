@@ -6,6 +6,106 @@ import Testing
 @MainActor
 @Suite("Native Notes", .serialized)
 struct NativeNotesTests {
+    @Test("Dropping tabs between notes or after the last note persists their order without switching editors")
+    func dragReorder() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let store = fixture.store
+        let first = store.addNote()
+        first.body = "API_TOKEN=sensitive"
+        let second = store.addNote()
+        second.body = "Same title"
+        let third = store.addNote()
+        third.body = "Same title"
+        store.selectedNoteID = second.id
+        let controller = NotesViewController(store: store, defaults: fixture.defaults)
+        let window = window(containing: controller.view)
+        defer { window.close() }
+        let strip = try #require(descendants(controller.view).compactMap { $0 as? NotesTabStrip }.first)
+        let tabs = try #require(strip.tabs)
+        let editor = try #require(descendants(controller.view).compactMap { $0 as? NoteTextView }.first)
+        editor.textView.setSelectedRange(NSRange(location: 2, length: 3))
+        let drag = NoteTabDrag()
+        defer { drag.draggingPasteboard.releaseGlobally() }
+        let width = tabs.frame.width / 3
+        func drop(_ index: Int, x: CGFloat) throws -> Bool {
+            try drag.start(in: strip, index: index, x: x)
+            return strip.performDragOperation(drag)
+        }
+
+        #expect(try !drop(0, x: width))
+        #expect(try drop(0, x: 2 * width))
+        #expect(tabs.options == [second.id, first.id, third.id])
+        #expect(tabs.control.selectedSegment == 0)
+        #expect(try drop(2, x: width / 2))
+        #expect(tabs.options == [third.id, second.id, first.id])
+        #expect(try drop(1, x: strip.bounds.maxX - 1))
+        #expect(tabs.options == [third.id, first.id, second.id])
+        #expect(tabs.control.selectedSegment == 2)
+        #expect(store.selectedNoteID == second.id)
+        #expect(editor.window === window)
+        #expect(editor.textView.selectedRange() == NSRange(location: 2, length: 3))
+        let saved = try ModelContext(fixture.container).fetch(FetchDescriptor<Note>(sortBy: [SortDescriptor(\.sortOrder)]))
+        #expect(saved.map(\.id) == tabs.options)
+    }
+
+    @Test("A drag scrolls an overflowing strip, and cancellation or a foreign source leaves the order alone")
+    func dragOverflowAndCancellation() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let ids = (0..<8).map { _ in fixture.store.addNote().id }
+        let controller = NotesViewController(store: fixture.store, defaults: fixture.defaults)
+        let window = window(containing: controller.view)
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 320, height: 600))
+        controller.view.layoutSubtreeIfNeeded()
+        let strip = try #require(descendants(controller.view).compactMap { $0 as? NotesTabStrip }.first)
+        let drag = NoteTabDrag()
+        defer { drag.draggingPasteboard.releaseGlobally() }
+        strip.scroll(.zero)
+        try drag.start(in: strip, index: 0, x: strip.visibleRect.maxX - 2)
+        #expect(strip.draggingEntered(drag) == .move)
+        #expect(strip.visibleRect.minX > 0)
+        #expect(strip.subviews.count == 2)
+        strip.draggingExited(drag)
+        #expect(strip.subviews.count == 1)
+        drag.draggingSource = nil
+        #expect(strip.draggingEntered(drag).isEmpty)
+        #expect(!strip.performDragOperation(drag))
+        #expect(fixture.store.notes.map(\.id) == ids)
+    }
+
+    @Test("Mouse movement starts a single drag for active or inactive tabs while clicks still select")
+    func tabPressTracking() throws {
+        let tabs = PilotSegmentedControl("Notes", selection: 0, options: [0, 1], title: String.init,
+                                         liftsOnPress: false) { _ in }
+        let window = window(containing: tabs)
+        defer { window.close() }
+        let control = tabs.control
+        var drags: [Int] = []
+        control.onSegmentDrag = { index, _ in drags.append(index) }
+        func event(_ type: NSEvent.EventType, _ x: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: control.convert(NSPoint(x: x, y: control.bounds.midY), to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+        for x in [control.bounds.width * 0.25, control.bounds.width * 0.75] {
+            control.mouseDown(with: try event(.leftMouseDown, x))
+            control.mouseDragged(with: try event(.leftMouseDragged, x + 6))
+            control.mouseUp(with: try event(.leftMouseUp, x + 6))
+        }
+        #expect(drags == [0, 1])
+        #expect(tabs.selection == 0)
+        let x = control.bounds.width * 0.75
+        control.mouseDown(with: try event(.leftMouseDown, x))
+        control.mouseDragged(with: try event(.leftMouseDragged, x + 1))
+        control.mouseUp(with: try event(.leftMouseUp, x + 1))
+        #expect(tabs.selection == 1)
+        #expect(drags == [0, 1])
+    }
+
     @Test("Overflowing Notes tabs preserve their full height and keep New Note outside the scroll area",
            arguments: [NSScroller.Style.legacy, .overlay], [1.0, 2.0])
     func overflowingTabs(style: NSScroller.Style, zoom: Double) throws {
@@ -228,6 +328,39 @@ struct NativeNotesTests {
 
     private func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
+    }
+
+    @MainActor
+    private final class NoteTabDrag: NSObject, NSDraggingInfo {
+        var draggingSource: Any?
+        var draggingLocation: NSPoint = .zero
+        let draggingPasteboard = NSPasteboard.withUniqueName()
+
+        func start(in strip: NotesTabStrip, index: Int, x: CGFloat) throws {
+            let item = try #require(strip.draggingItem(for: index))
+            let payload = try #require(item.item as? NSPasteboardItem)
+            #expect(payload.types == strip.registeredDraggedTypes)
+            #expect(payload.string(forType: .string) == nil)
+            draggingPasteboard.clearContents()
+            #expect(draggingPasteboard.writeObjects([payload]))
+            draggingSource = strip
+            draggingLocation = strip.convert(NSPoint(x: x, y: strip.bounds.midY), to: nil)
+        }
+
+        var draggingDestinationWindow: NSWindow? { (draggingSource as? NSView)?.window }
+        let draggingSourceOperationMask: NSDragOperation = .move
+        let draggedImageLocation: NSPoint = .zero
+        nonisolated var draggedImage: NSImage? { nil }
+        let draggingSequenceNumber = 1
+        var draggingFormation: NSDraggingFormation = .none
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        let springLoadingHighlight: NSSpringLoadingHighlight = .none
+        func resetSpringLoading() {}
+        func slideDraggedImage(to point: NSPoint) {}
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?,
+                                    classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                                    using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
     }
 
     @MainActor

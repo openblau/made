@@ -28,9 +28,11 @@ struct AgentModelPickerGalleryTests {
     func codexMatchesReference() async throws {
         for dark in [false, true] {
             let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: dark)
-            #expect(picker.visibleRows.map(\.name) == ["6.1 Sol", "6 Astra", "6.1 Terra", "6 Sol"])
-            #expect(picker.rowViews.map { !$0.check.isHidden } == [true, false, false, false])
+            #expect(picker.visibleRows.map(\.name) == PickerFixtures.codexModels.prefix(7).map { $0.1 })
+            #expect(picker.rowViews.filter { !$0.check.isHidden }.map(\.row.name) == ["6.1 Sol"])
             #expect(!picker.showMoreButton.isHidden)
+            let scroll = try #require(picker.showMoreButton.enclosingScrollView)
+            #expect(scroll.documentVisibleRect.contains(picker.showMoreButton.frame))
             #expect(picker.isReasoningVisible && !picker.reasoningLabel.isHidden)
             #expect(picker.reasoningTitleLabel.stringValue == "6.1 Sol")
             #expect(picker.reasoningButtons.map(\.choice.name) == ["Low", "Medium", "High", "Extra High", "Max", "Ultra"])
@@ -41,7 +43,7 @@ struct AgentModelPickerGalleryTests {
             #expect(picker.modeButton.shieldSymbol == "shield.slash")
             #expect(picker.railButtons.count == 1 + ChatAgent.allCases.count)
             #expect(picker.railButtons.filter(\.isSelectedTab).map(\.kind) == [.agent(.codex)])
-            #expect(picker.preferredContentSize == NSSize(width: 600, height: 396))
+            #expect(picker.preferredContentSize == NSSize(width: 728, height: 418))
             #expect(recorder.actions.isEmpty)
             try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "codex-\(dark ? "dark" : "light")")
@@ -52,8 +54,8 @@ struct AgentModelPickerGalleryTests {
     func claude() async throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.claude(), dark: dark)
-            #expect(picker.visibleRows.map(\.name) == ["Default (recommended)", "Opus 5.5", "Fable 5.1", "Sonnet 5.5"])
-            #expect(picker.rowViews.map { !$0.check.isHidden } == [false, true, false, false])
+            #expect(picker.visibleRows == Array(picker.state.rows.prefix(7)))
+            #expect(picker.rowViews.filter { !$0.check.isHidden }.map(\.row.name) == ["Opus 5.5"])
             #expect(picker.reasoningButtons.first { $0.choice.isCurrent }?.choice.name == "High")
             #expect(picker.modeButton.modeName == "Auto" && picker.modeButton.shieldSymbol == "checkmark.shield")
             try await Picker.capture(Picker.scene(picker, trigger: ("Opus 5.5", "High"), agent: .claude, dark: dark),
@@ -81,7 +83,7 @@ struct AgentModelPickerGalleryTests {
             #expect(!picker.isReasoningVisible && picker.reasoningLabel.isHidden && picker.reasoningButtons.isEmpty)
             #expect(picker.fastToggle.isHidden && !picker.modeButton.isHidden)
             let row = try #require(picker.rowViews.first)
-            #expect(row.frame.width > 600 - 46 - 192, "The middle column takes the reasoning column's width")
+            #expect(row.frame.width == picker.metrics.width - picker.metrics.rail - 2 * picker.metrics.inset)
             try await Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: dark),
                                name: "cursor-\(dark ? "dark" : "light")")
         }
@@ -100,6 +102,61 @@ struct AgentModelPickerGalleryTests {
             #expect(empty.visibleRows.isEmpty && !empty.emptyLabel.isHidden)
             #expect(empty.emptyLabel.stringValue == "Star a model to keep it here")
         }
+    }
+
+    @Test("Mixed favorites fit all nine effort headings on one line above their cells")
+    func favoritesEffortGrid() async throws {
+        var state = PickerFixtures.favorites()
+        state.fast = nil
+        state.modeName = nil
+        state.reasoningTitle = ""
+        state.canSelectReasoningHeader = false
+        state.reasoning = PickerFixtures.claude().reasoning + PickerFixtures.choices([
+            ("", "Default", nil), ("ultra", "Ultra", nil), ("persistent", "Persistent", nil),
+        ], current: "none")
+        state.rows[0].isCurrent = false
+        state.rows += PickerFixtures.rows(.kimi, [("flash", "K3.2 Flash", nil)], current: "")
+        state.rows += PickerFixtures.rows(.gemini, [("neon", "Gemini Neon", nil)], current: "")
+        state.rows += PickerFixtures.rows(.claude, [("default", "Default (recommended)", nil), ("sonnet", "Sonnet", nil)], current: "default")
+        for index in state.rows.indices {
+            state.rows[index].isFavorite = true
+            state.rows[index].supportedLevels = switch state.rows[index].agent {
+            case .claude: ["default", "low", "medium", "high", "xhigh", "max"]
+            case .codex: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+            case .kimi: ["low", "high", "max"]
+            case .gemini: ["low", "medium", "high", "xhigh"]
+            default: [""]
+            }
+        }
+        for dark in [false, true] {
+            let (picker, _) = Picker.make(state, dark: dark)
+            let scroll = try #require(picker.showMoreButton.enclosingScrollView)
+            #expect(picker.reasoningButtons.count == 9)
+            for (index, button) in picker.reasoningButtons.enumerated() {
+                let font = AgentChatText.font(11, .semibold)
+                let width = (button.choice.name as NSString).size(withAttributes: [.font: font]).width
+                #expect(button.bounds.width >= width + 2)
+                #expect(scroll.documentVisibleRect.contains(button.frame))
+                #expect(picker.effortCells.allSatisfy { $0[index].frame.midX == button.frame.midX })
+            }
+            try await Picker.capture(Picker.scene(picker, trigger: ("Default (recommended)", "High"), agent: .claude, dark: dark),
+                                     name: "favorites-grid-\(dark ? "dark" : "light")")
+        }
+    }
+
+    @Test("The current model occupies the seventh slot if it would otherwise be hidden")
+    func currentModelBeyondCutoff() {
+        var state = PickerFixtures.codex()
+        state.rows[0].isCurrent = false
+        state.rows[7].isCurrent = true
+        let (picker, _) = Picker.make(state, dark: true)
+        #expect(picker.visibleRows == Array(state.rows.prefix(6)) + [state.rows[7]])
+        #expect(!picker.showMoreButton.isHidden)
+        picker.expand()
+        #expect(picker.visibleRows == state.rows)
+        state.rows.removeFirst()
+        picker.update(state)
+        #expect(picker.visibleRows == state.rows && picker.showMoreButton.isHidden)
     }
 
     @Test("A provider without a cached catalog shows one placeholder row")
@@ -155,6 +212,8 @@ struct AgentModelPickerGalleryTests {
         let (picker, _) = Picker.make(state, dark: true)
         #expect(picker.groupLabels.map(\.stringValue) == ["Recommended", "All models"])
         #expect(picker.entries.prefix(3) == [.group("Recommended"), .row(0), .row(1)])
+        let scroll = try #require(picker.showMoreButton.enclosingScrollView)
+        #expect(scroll.documentVisibleRect.contains(picker.showMoreButton.frame))
         try await Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: true), name: "grouped-dark")
     }
 
@@ -180,6 +239,34 @@ struct AgentModelPickerGalleryTests {
     }
 
     // MARK: - Actions
+
+    @Test("Hovering a rail icon immediately identifies its provider without moving focus")
+    func providerHover() throws {
+        let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: true, inWindow: true)
+        let window = try #require(picker.view.window)
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        let focus = window.firstResponder
+        let names = ["Favorites", "Anthropic", "Cursor", "OpenAI", "Kimi", "xAI", "Google", "OpenCode"]
+        #expect(picker.railButtons.count == names.count)
+        for (button, name) in zip(picker.railButtons, names) {
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                try #require(NSEvent.enterExitEvent(with: type, location: center, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil))
+            }
+            button.mouseEntered(with: try event(.mouseEntered))
+            let panel = try #require(button.hoverPanel)
+            #expect(panel.isVisible && panel.ignoresMouseEvents)
+            #expect((panel.contentView?.subviews.first as? NSTextField)?.stringValue == name)
+            #expect(!panel.frame.intersects(window.convertToScreen(button.convert(button.bounds, to: nil))))
+            #expect(window.firstResponder === focus)
+            button.mouseExited(with: try event(.mouseExited))
+            #expect(button.hoverPanel == nil && !panel.isVisible)
+        }
+        #expect(recorder.actions.isEmpty)
+    }
 
     @Test("Clicks send model, tab, favorite, reasoning, speed and mode actions")
     func clickActions() throws {

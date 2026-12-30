@@ -523,7 +523,8 @@ struct AgentModelPickerIntegrationTests {
         let insets = view.view.safeAreaInsets
         #expect(view.root.convert(view.root.bounds, to: view.view) == view.view.safeAreaRect)
         #expect(view.preferredContentSize.width == view.metrics.width + insets.left + insets.right)
-        #expect(view.preferredContentSize.height == view.metrics.height(footer: true) + insets.top + insets.bottom)
+        let height = view.metrics.height(models: view.state.rows.count, groups: 0, reasoning: true, footer: true)
+        #expect(view.preferredContentSize.height == height + insets.top + insets.bottom)
         picker.close()
     }
 

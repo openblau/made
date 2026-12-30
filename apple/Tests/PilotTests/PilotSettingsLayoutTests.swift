@@ -65,7 +65,7 @@ struct PilotSettingsLayoutTests {
         let list = try #require(sections.enclosingScrollView).convert(try #require(sections.enclosingScrollView).bounds, to: nil)
         #expect(abs(frameHeight - list.maxY - titlebar) < 0.5, "List top \(list.maxY), title bar \(titlebar)")
         // Only the toolbar row carries the page title; pages have no big heading.
-        for index in 0..<4 {
+        for index in 0..<5 {
             sections.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             controller.view.layoutSubtreeIfNeeded()
             let headings = descendants(controller.view).compactMap { $0 as? NSTextField }
@@ -133,6 +133,25 @@ struct PilotSettingsLayoutTests {
         #expect(fixture.updater.updater.automaticallyChecksForUpdates == !original)
     }
 
+    @Test("Storage shows usage and purge controls without an unsolicited scan")
+    func storagePage() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let (controller, window) = fixture.present()
+        defer { window.orderOut(nil); window.close() }
+        let sections = try #require(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
+        sections.selectRowIndexes(IndexSet(integer: 4), byExtendingSelection: false)
+        let title = try #require(view("settings.pageTitle", in: controller.view) as? NSTextField)
+        let refresh = try #require(view("settings.storage.refresh", in: controller.view) as? NSButton)
+        let purge = try #require(view("settings.storage.purge-all", in: controller.view) as? NSButton)
+        let retention = try #require(view("settings.storage.retention", in: controller.view) as? NSPopUpButton)
+        #expect(title.stringValue == "Storage")
+        #expect(refresh.isEnabled)
+        #expect(!purge.isEnabled)
+        #expect(retention.selectedItem?.tag == AgentLogRetention.thirtyDays.rawValue)
+        #expect(fixture.defaults.string(forKey: SettingsTab.storageKey) == SettingsTab.storage)
+    }
+
     @Test("Review screenshots", .enabled(if: ProcessInfo.processInfo.environment["MADE_SETTINGS_REVIEW_OUTPUT"] != nil))
     func reviewScreenshots() async throws {
         let output = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["MADE_SETTINGS_REVIEW_OUTPUT"]))
@@ -144,7 +163,7 @@ struct PilotSettingsLayoutTests {
             defer { window.orderOut(nil); window.close() }
             window.setFrame(NSRect(x: 0, y: 0, width: 1000, height: 720), display: true)
             let sections = try #require(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
-            for (index, name) in ["general", "sidebar", "drones", "usage"].enumerated() {
+            for (index, name) in ["general", "sidebar", "drones", "usage", "storage"].enumerated() {
                 sections.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
                 let frame = try #require(window.contentView?.superview)
                 frame.layoutSubtreeIfNeeded()

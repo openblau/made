@@ -75,21 +75,24 @@ struct AgentModelPickerMetrics {
     /// Match the fixed corner mask of the native popover at every UI zoom.
     static let cardRadius: CGFloat = 20
     var scale: CGFloat
-    var width: CGFloat { 600 * scale }
+    var width: CGFloat { 728 * scale }
     var rail: CGFloat { 46 * scale }
-    var reasoning: CGFloat { 192 * scale }
+    var minimumModelWidth: CGFloat { 256 * scale }
     var header: CGFloat { 46 * scale }
-    var body: CGFloat { 304 * scale }
     var footer: CGFloat { 46 * scale }
     var row: CGFloat { 34 * scale }
     var groupHeader: CGFloat { 26 * scale }
-    /// Reasoning level titles: tall enough for "Extra high" on two lines.
     var levelHeader: CGFloat { 34 * scale }
     var inset: CGFloat { 12 * scale }
     var listTop: CGFloat { 10 * scale }
-    static let collapsedRowCount = 4
+    static let collapsedRowCount = 7
 
-    func height(footer visible: Bool) -> CGFloat { header + body + (visible ? footer : 0) }
+    /// The provider rail sets the minimum. Allow one extra row for Show more.
+    func height(models: Int, groups: Int, reasoning: Bool, footer visible: Bool) -> CGFloat {
+        let rows = CGFloat(min(models, Self.collapsedRowCount + 1))
+        let list = 2 * listTop + (reasoning ? levelHeader : 0) + CGFloat(groups) * groupHeader + rows * row
+        return header + max(304 * scale, list) + (visible ? footer : 0)
+    }
 }
 
 /// The popover content: provider rail, searchable model list, reasoning
@@ -173,6 +176,7 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         configureSearchField()
         listScroll.drawsBackground = false
         listScroll.hasVerticalScroller = true
+        listScroll.hasHorizontalScroller = true
         listScroll.autohidesScrollers = true
         listScroll.scrollerStyle = .overlay
         listScroll.horizontalScrollElasticity = .none
@@ -265,9 +269,13 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     }
 
     private func updatePreferredContentSize() {
+        // Keep the card steady while searching or expanding a grouped catalog.
+        let preview = collapsedRows
+        let groups = Self.entries(for: preview).count - preview.count
+        let height = metrics.height(models: state.rows.count, groups: groups, reasoning: isReasoningVisible, footer: isFooterVisible)
         let insets = chromeInsets
         preferredContentSize = NSSize(width: metrics.width + insets.left + insets.right,
-                                      height: metrics.height(footer: isFooterVisible) + insets.top + insets.bottom)
+                                      height: height + insets.top + insets.bottom)
     }
 
     private func chromeInsetsChanged(_ insets: NSEdgeInsets) {
@@ -313,21 +321,31 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         for button in railButtons { button.configure(selected: button.kind == state.selectedTab, scale: metrics.scale) }
     }
 
-    private func renderList() {
-        let filtered = Self.filter(state.rows, query: query)
-        let collapsible = query.isEmpty && !isExpanded && filtered.count > AgentModelPickerMetrics.collapsedRowCount
-        visibleRows = collapsible ? Array(filtered.prefix(AgentModelPickerMetrics.collapsedRowCount)) : filtered
-        if collapsible, isReasoningVisible, let current = filtered.first(where: \.isCurrent),
-           !visibleRows.contains(current) {
-            visibleRows.append(current)
+    private var collapsedRows: [AgentModelPickerState.Row] {
+        let limit = AgentModelPickerMetrics.collapsedRowCount
+        guard state.rows.count > limit else { return state.rows }
+        var rows = Array(state.rows.prefix(limit))
+        if !rows.contains(where: \.isCurrent), let current = state.rows.dropFirst(limit).first(where: \.isCurrent) {
+            rows[limit - 1] = current
         }
-        entries = []
+        return rows
+    }
+
+    private static func entries(for rows: [AgentModelPickerState.Row]) -> [ListEntry] {
+        var entries: [ListEntry] = []
         var lastGroup: String?
-        for (index, row) in visibleRows.enumerated() {
+        for (index, row) in rows.enumerated() {
             if let group = row.group, group != lastGroup { entries.append(.group(group)) }
             lastGroup = row.group
             entries.append(.row(index))
         }
+        return entries
+    }
+
+    private func renderList() {
+        let filtered = Self.filter(state.rows, query: query)
+        visibleRows = query.isEmpty && !isExpanded ? collapsedRows : filtered
+        entries = Self.entries(for: visibleRows)
         groupLabels.forEach { $0.removeFromSuperview() }
         // Same rows (a favorite toggled or moved, a model selected,
         // editability flipped): reconfigure in place so hover, the visible
@@ -501,9 +519,8 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             let center = index == 0 ? 26 * m.scale : 71 * m.scale + CGFloat(index - 1) * 40 * m.scale
             button.frame = NSRect(x: railX, y: center - tab / 2, width: m.rail, height: tab)
         }
-        let listWidth = railX
-        let effortWidth = isReasoningVisible ? max(m.reasoning, min(listWidth * 0.57, CGFloat(reasoningButtons.count) * 56 * m.scale)) : 0
-        let modelWidth = listWidth - effortWidth
+        listScroll.frame = NSRect(x: 0, y: m.header, width: railX, height: max(0, footerTop - m.header))
+        let modelWidth = layoutList(width: listScroll.contentSize.width)
         let searchHeight = ceil(searchField.intrinsicContentSize.height)
         searchField.frame = NSRect(x: m.inset, y: (m.header - searchHeight) / 2,
                                    width: modelWidth - 2 * m.inset, height: searchHeight)
@@ -513,8 +530,6 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         let titleX = reasoningLabel.frame.maxX + 8 * m.scale
         reasoningTitleLabel.frame = NSRect(x: titleX, y: (m.header - labelFit.height) / 2,
                                            width: max(0, railX - m.inset - titleX), height: labelFit.height)
-        listScroll.frame = NSRect(x: 0, y: m.header, width: listWidth, height: max(0, footerTop - m.header))
-        layoutList(width: listScroll.contentSize.width, effortWidth: effortWidth)
         // Footer.
         let fastSize = fastToggle.preferredSize
         fastToggle.frame = NSRect(x: 14 * m.scale, y: footerTop + (m.footer - fastSize.height) / 2,
@@ -524,14 +539,21 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
                                   width: modeSize.width, height: modeSize.height)
     }
 
-    private func layoutList(width: CGFloat, effortWidth: CGFloat) {
+    /// Share spare width between columns. Oversized grids scroll horizontally.
+    private func layoutList(width: CGFloat) -> CGFloat {
         let m = metrics
-        let modelWidth = width - effortWidth
+        let count = CGFloat(reasoningButtons.count)
+        let minimum = reasoningButtons.reduce(m.inset) { $0 + $1.preferredWidth }
+        let target = max(192, count * 56) * m.scale
+        let effortWidth = count == 0 ? 0 : max(minimum, min(target, width - m.minimumModelWidth))
+        let extra = count == 0 ? 0 : (effortWidth - minimum) / count
+        let modelWidth = max(m.minimumModelWidth, width - effortWidth)
         let rowWidth = modelWidth - m.inset * 2
-        let step = (effortWidth - m.inset) / CGFloat(max(1, reasoningButtons.count))
         var y = m.listTop
-        for (index, button) in reasoningButtons.enumerated() {
-            button.frame = NSRect(x: modelWidth + CGFloat(index) * step, y: y, width: step, height: m.levelHeader)
+        var x = modelWidth
+        for button in reasoningButtons {
+            button.frame = NSRect(x: x, y: y, width: button.preferredWidth + extra, height: m.levelHeader)
+            x = button.frame.maxX
         }
         if !reasoningButtons.isEmpty { y += m.levelHeader }
 
@@ -551,8 +573,8 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
                 rowViews[index].frame = NSRect(x: m.inset, y: rowY, width: rowWidth, height: m.row)
                 rowViews[index].needsLayout = true
                 if effortCells.indices.contains(index) {
-                    for (column, cell) in effortCells[index].enumerated() {
-                        cell.frame = NSRect(x: modelWidth + CGFloat(column) * step, y: rowY, width: step, height: m.row)
+                    for (button, cell) in zip(reasoningButtons, effortCells[index]) {
+                        cell.frame = NSRect(x: button.frame.minX, y: rowY, width: button.frame.width, height: m.row)
                     }
                 }
                 y += m.row
@@ -568,10 +590,11 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             emptyLabel.frame = NSRect(x: m.inset + 8 * m.scale, y: y + (m.row - height) / 2, width: rowWidth - 16 * m.scale, height: height)
             y += m.row
         }
-        listDocument.frame = NSRect(x: 0, y: 0, width: width, height: max(y + m.listTop, listScroll.contentSize.height))
+        listDocument.frame = NSRect(x: 0, y: 0, width: modelWidth + effortWidth, height: max(y + m.listTop, listScroll.contentSize.height))
         if let rowDrag {
             dragSurface.frame = NSRect(x: m.inset, y: rowDrag.y, width: listDocument.frame.width - 2 * m.inset, height: m.row)
         }
+        return modelWidth
     }
 
     // MARK: - Interaction

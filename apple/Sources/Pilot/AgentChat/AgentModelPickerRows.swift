@@ -73,11 +73,17 @@ final class AgentModelPickerFlippedView: NSView {
 @MainActor
 final class AgentModelPickerRailButton: NSButton {
     let kind: AgentModelPickerState.Tab.Kind
+    private let hoverTitle: String
+    private(set) var hoverPanel: NSPanel?
     private(set) var isSelectedTab = false
     var onPress: () -> Void = {}
 
     init(tab: AgentModelPickerState.Tab) {
         kind = tab.kind
+        hoverTitle = switch tab.kind {
+        case .favorites, .agent(.kimi): tab.title
+        case .agent(let agent): agent.fleetHarness.entry.provider
+        }
         super.init(frame: .zero)
         title = ""
         isBordered = false
@@ -87,8 +93,8 @@ final class AgentModelPickerRailButton: NSButton {
         focusRingType = .exterior
         target = self
         action = #selector(press)
-        toolTip = tab.title
         setAccessibilityLabel(tab.title)
+        if hoverTitle != tab.title { setAccessibilityHelp(hoverTitle) }
         setAccessibilityRole(.radioButton)
         switch tab.kind {
         case .favorites:
@@ -98,6 +104,8 @@ final class AgentModelPickerRailButton: NSButton {
             image = AgentModelPickerBrand.image(for: agent)
             setAccessibilityIdentifier("agent-model-picker.tab.\(agent.rawValue)")
         }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -130,7 +138,52 @@ final class AgentModelPickerRailButton: NSButton {
         NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
     }
 
-    @objc private func press() { onPress() }
+    /// Show the provider immediately, outside the grid when the screen allows.
+    override func mouseEntered(with event: NSEvent) {
+        guard hoverPanel == nil, let window, let screen = window.screen else { return }
+        let scale = CGFloat(PilotUIZoomController.shared.factor)
+        let label = AgentChatText.makeLabel()
+        AgentChatText.apply(label, text: hoverTitle, font: AgentChatText.font(12, .medium), color: .textPrimary)
+        label.sizeToFit()
+        label.frame.origin = NSPoint(x: 6 * scale, y: 4 * scale)
+        let size = NSSize(width: label.frame.width + 12 * scale, height: label.frame.height + 8 * scale)
+        let anchor = window.convertToScreen(convert(bounds, to: nil))
+        let gap = 6 * scale
+        let right = anchor.maxX + gap
+        let x = right + size.width <= screen.visibleFrame.maxX ? right : anchor.minX - gap - size.width
+        let frame = NSRect(x: x, y: anchor.midY - size.height / 2, width: size.width, height: size.height)
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.appearance = effectiveAppearance
+        let surface = AgentChatSurfaceView(fill: .pickerRaised, border: .pickerHairline, cornerRadius: 6 * scale)
+        surface.addSubview(label)
+        panel.contentView = surface
+        hoverPanel = panel
+        window.addChildWindow(panel, ordered: .above)
+    }
+
+    override func mouseExited(with event: NSEvent) { hideHoverPanel() }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        hideHoverPanel()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func hideHoverPanel() {
+        guard let hoverPanel else { return }
+        hoverPanel.parent?.removeChildWindow(hoverPanel)
+        hoverPanel.orderOut(nil)
+        self.hoverPanel = nil
+    }
+
+    @objc private func press() {
+        hideHoverPanel()
+        onPress()
+    }
 }
 
 /// A grid intersection commits a model and an effort level together.
@@ -244,7 +297,7 @@ final class AgentModelEffortCell: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         guard !selected, !hovering || !isEnabled else { return }
         NSColor.labelColor.withAlphaComponent(isEnabled ? 0.32 : 0.12).setFill()
-        let width = min(bounds.width * 0.3, bounds.height * 0.42)
+        let width = bounds.height * 0.36
         let rect = NSRect(x: bounds.midX - width / 2, y: bounds.midY - 2, width: width, height: 4)
         NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
     }
@@ -489,8 +542,7 @@ final class AgentModelPickerRowView: NSView {
 
 // MARK: - Reasoning choices
 
-/// A reasoning level: text left, ✓ right. Focusable without Full Keyboard
-/// Access so Tab reaches the column; ↑/↓ move between levels.
+/// A reasoning column heading. Tab reaches the grid and ↑/↓ move between levels.
 @MainActor
 final class AgentModelPickerChoiceButton: NSButton {
     private(set) var choice: AgentModelPickerState.Choice
@@ -498,6 +550,7 @@ final class AgentModelPickerChoiceButton: NSButton {
     var onArrow: (Int) -> Void = { _ in }
     private var hovering = false
     private var scale: CGFloat
+    private(set) var preferredWidth: CGFloat = 0
 
     init(choice: AgentModelPickerState.Choice, enabled: Bool, scale: CGFloat) {
         self.choice = choice
@@ -519,7 +572,11 @@ final class AgentModelPickerChoiceButton: NSButton {
         self.choice = choice
         self.scale = scale
         isEnabled = enabled
-        toolTip = choice.detail
+        // Measure the selected weight so switching effort never moves the columns.
+        let font = AgentChatText.font(11, .semibold)
+        let width = (choice.name as NSString).size(withAttributes: [.font: font]).width + 8 * scale
+        preferredWidth = min(96 * scale, max(32 * scale, width))
+        toolTip = width > preferredWidth ? [choice.name, choice.detail].compactMap { $0 }.joined(separator: "\n") : choice.detail
         setAccessibilityLabel(choice.name)
         setAccessibilityValue(choice.isCurrent ? 1 : 0)
         setAccessibilityHelp(choice.detail)
@@ -540,7 +597,7 @@ final class AgentModelPickerChoiceButton: NSButton {
         }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
-        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.lineBreakMode = .byTruncatingTail
         let font = AgentChatText.font(11, choice.isCurrent ? .semibold : .regular)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font, .paragraphStyle: paragraph,
@@ -548,10 +605,8 @@ final class AgentModelPickerChoiceButton: NSButton {
         ]
         let text = choice.name as NSString
         let width = max(1, bounds.width - 2)
-        let height = min(bounds.height, ceil(text.boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
-            options: .usesLineFragmentOrigin, attributes: attributes).height))
-        text.draw(with: NSRect(x: 1, y: (bounds.height - height) / 2, width: width, height: height),
-                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes)
+        let height = ceil(text.size(withAttributes: attributes).height)
+        text.draw(in: NSRect(x: 1, y: (bounds.height - height) / 2, width: width, height: height), withAttributes: attributes)
     }
 
     override func updateTrackingAreas() {
