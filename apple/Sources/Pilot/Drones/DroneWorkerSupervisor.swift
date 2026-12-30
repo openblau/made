@@ -1,7 +1,11 @@
+import Darwin
 import Foundation
 
 @MainActor
 final class DroneWorkerSupervisor {
+    static let defaultPostWakeTailscaleHedgeDelay: Duration = .seconds(2)
+    static let defaultPostWakeHedgeWindow: Duration = .seconds(30)
+
     let droneID: UUID
 
     private var record: DroneRecord
@@ -36,10 +40,14 @@ final class DroneWorkerSupervisor {
     private var lastActivityDiagnosticsUpdate = ContinuousClock.now
     private var isRunning = false
     private var autoEnrollPending: Bool
+    private var postWakeHedgeDeadline: ContinuousClock.Instant?
+    var postWakeTailscaleHedgeDelay: Duration = DroneWorkerSupervisor.defaultPostWakeTailscaleHedgeDelay
+    var postWakeHedgeWindow: Duration = DroneWorkerSupervisor.defaultPostWakeHedgeWindow
     private let pendingRequests = PendingEnvelopeRequests()
     private let activityClock = SupervisorActivityClock()
 
     var currentGeneration: UInt64 { generation }
+    var currentEndpoints: [DroneEndpoint] { record.endpoints }
 
     init(
         record: DroneRecord,
@@ -89,7 +97,11 @@ final class DroneWorkerSupervisor {
         beginGeneration(requestPairing: requestPairing)
     }
 
-    func networkDidRecover() {
+    func networkDidRecover(afterWake: Bool = true) {
+        if afterWake {
+            postWakeHedgeDeadline = timing.now() + postWakeHedgeWindow
+            DroneTailscalePathProbe.warmCacheAsync()
+        }
         guard isRunning else { return }
         switch state {
         case .offline(_, .some), .busy:
@@ -423,14 +435,25 @@ final class DroneWorkerSupervisor {
                     transition(.connecting(attempt: diagnostics.connectAttempts))
 
                     do {
-                        let connection = try await transport.connect(makeTransportRequest(
-                            endpoint: endpoint,
-                            expectedIdentityFingerprint: record.verifiedIdentityFingerprint,
-                            requestPairing: pairing,
-                            autoEnroll: autoEnrollPending && !pairing,
-                            raceToken: nil,
-                            isUpgradeProbe: false
-                        ))
+                        let connection: any DroneConnection
+                        if !pairing,
+                           Self.isTailscaleEndpoint(endpoint),
+                           shouldHedgeTailscalePostWake {
+                            connection = try await connectWithPostWakeTailscaleHedge(
+                                endpoint: endpoint,
+                                expectedFingerprint: record.verifiedIdentityFingerprint,
+                                generation: candidate
+                            )
+                        } else {
+                            connection = try await transport.connect(makeTransportRequest(
+                                endpoint: endpoint,
+                                expectedIdentityFingerprint: record.verifiedIdentityFingerprint,
+                                requestPairing: pairing,
+                                autoEnroll: autoEnrollPending && !pairing,
+                                raceToken: nil,
+                                isUpgradeProbe: false
+                            ))
+                        }
                         guard isCurrent(candidate) else {
                             connection.close()
                             return
@@ -507,6 +530,7 @@ final class DroneWorkerSupervisor {
             record.verifiedIdentityFingerprint = connection.peer.identityFingerprint
             pairing = false
             autoEnrollPending = false
+            postWakeHedgeDeadline = nil
             self.connection = connection
             self.activeEndpoint = endpoint
             let connectedAt = timing.now()
@@ -554,6 +578,8 @@ final class DroneWorkerSupervisor {
         case connected(endpoint: DroneEndpoint, connection: any DroneConnection)
         case failed(endpoint: DroneEndpoint, error: any Error)
         case headStartElapsed
+        case hedgeTailscale(endpoint: DroneEndpoint)
+        case timerCancelled
     }
 
     nonisolated static func orderedEndpointsForHappyEyeballs(_ endpoints: [DroneEndpoint]) -> [DroneEndpoint] {
@@ -609,24 +635,44 @@ final class DroneWorkerSupervisor {
         let maxInFlight = DroneLANTransport.maxConcurrentRaceAttemptsPerPeer
         let hasLANHeadStart = ordered.first?.isLANPreferred == true
             && ordered.dropFirst().contains(where: { !$0.isLANPreferred })
+        let hedgeEnabled = shouldHedgeTailscalePostWake
+        let hedgeDelay = postWakeTailscaleHedgeDelay
 
         return await withTaskGroup(of: RaceStepResult.self) { group in
             var nextIndex = 0
             var inFlightEndpoints = 0
+            var inFlightByEndpoint: [DroneEndpoint: Int] = [:]
+            var hedgedEndpoints: Set<DroneEndpoint> = []
             var waitingForHeadStart = false
             var terminalError: (any Error)?
             var lastError: (any Error) = DroneTransportError.connectionFailed
 
-            if nextIndex < ordered.count, isCurrent(candidate) {
-                let endpoint = ordered[nextIndex]
-                nextIndex += 1
+            @MainActor func launchEndpoint(_ endpoint: DroneEndpoint) {
                 inFlightEndpoints += 1
+                inFlightByEndpoint[endpoint, default: 0] += 1
                 addRaceAttempt(
                     endpoint: endpoint,
                     expectedFingerprint: expectedFingerprint,
                     raceToken: raceToken,
                     to: &group
                 )
+                if hedgeEnabled, Self.isTailscaleEndpoint(endpoint), !hedgedEndpoints.contains(endpoint) {
+                    let sleepFn = timing.sleep
+                    group.addTask {
+                        do {
+                            try await sleepFn(hedgeDelay)
+                            return .hedgeTailscale(endpoint: endpoint)
+                        } catch {
+                            return .timerCancelled
+                        }
+                    }
+                }
+            }
+
+            if nextIndex < ordered.count, isCurrent(candidate) {
+                let endpoint = ordered[nextIndex]
+                nextIndex += 1
+                launchEndpoint(endpoint)
             }
 
             if nextIndex < ordered.count {
@@ -642,13 +688,7 @@ final class DroneWorkerSupervisor {
                     while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
                         let endpoint = ordered[nextIndex]
                         nextIndex += 1
-                        inFlightEndpoints += 1
-                        addRaceAttempt(
-                            endpoint: endpoint,
-                            expectedFingerprint: expectedFingerprint,
-                            raceToken: raceToken,
-                            to: &group
-                        )
+                        launchEndpoint(endpoint)
                     }
                 }
             }
@@ -663,17 +703,35 @@ final class DroneWorkerSupervisor {
                     while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
                         let endpoint = ordered[nextIndex]
                         nextIndex += 1
-                        inFlightEndpoints += 1
-                        addRaceAttempt(
-                            endpoint: endpoint,
-                            expectedFingerprint: expectedFingerprint,
-                            raceToken: raceToken,
-                            to: &group
-                        )
+                        launchEndpoint(endpoint)
                     }
+
+                case .timerCancelled:
+                    continue
+
+                case .hedgeTailscale(let endpoint):
+                    guard winner == nil, isCurrent(candidate),
+                          (inFlightByEndpoint[endpoint] ?? 0) > 0,
+                          !hedgedEndpoints.contains(endpoint)
+                    else { continue }
+                    hedgedEndpoints.insert(endpoint)
+                    diagnostics.record(
+                        "hedging post-wake Tailscale connection to \(endpoint.displayText)",
+                        at: date(),
+                        category: .route
+                    )
+                    inFlightEndpoints += 1
+                    inFlightByEndpoint[endpoint, default: 0] += 1
+                    addRaceAttempt(
+                        endpoint: endpoint,
+                        expectedFingerprint: expectedFingerprint,
+                        raceToken: raceToken,
+                        to: &group
+                    )
 
                 case .connected(let endpoint, let conn):
                     inFlightEndpoints -= 1
+                    inFlightByEndpoint[endpoint] = max(0, (inFlightByEndpoint[endpoint] ?? 1) - 1)
                     if winner != nil || !isCurrent(candidate) {
                         conn.close()
                         continue
@@ -700,19 +758,14 @@ final class DroneWorkerSupervisor {
                             while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
                                 let nextEndpoint = ordered[nextIndex]
                                 nextIndex += 1
-                                inFlightEndpoints += 1
-                                addRaceAttempt(
-                                    endpoint: nextEndpoint,
-                                    expectedFingerprint: expectedFingerprint,
-                                    raceToken: raceToken,
-                                    to: &group
-                                )
+                                launchEndpoint(nextEndpoint)
                             }
                         }
                     }
 
                 case .failed(let endpoint, let error):
                     inFlightEndpoints -= 1
+                    inFlightByEndpoint[endpoint] = max(0, (inFlightByEndpoint[endpoint] ?? 1) - 1)
                     guard winner == nil else { continue }
                     if error is CancellationError { continue }
                     let issue = Self.issue(for: error)
@@ -728,13 +781,7 @@ final class DroneWorkerSupervisor {
                     while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
                         let nextEndpoint = ordered[nextIndex]
                         nextIndex += 1
-                        inFlightEndpoints += 1
-                        addRaceAttempt(
-                            endpoint: nextEndpoint,
-                            expectedFingerprint: expectedFingerprint,
-                            raceToken: raceToken,
-                            to: &group
-                        )
+                        launchEndpoint(nextEndpoint)
                     }
                 }
 
@@ -1086,6 +1133,192 @@ extension DroneWorkerSupervisor {
 
     nonisolated private static func timeoutCheckInterval(_ timing: DroneSupervisorTiming) -> Duration {
         min(timing.heartbeatInterval, timing.heartbeatTimeout)
+    }
+}
+
+extension DroneWorkerSupervisor {
+    private var shouldHedgeTailscalePostWake: Bool {
+        guard let deadline = postWakeHedgeDeadline, postWakeTailscaleHedgeDelay > .zero else { return false }
+        return timing.now() < deadline
+    }
+
+    nonisolated static func isTailscaleEndpoint(_ endpoint: DroneEndpoint) -> Bool {
+        guard case .hostPort(let rawHost, _) = endpoint else { return false }
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return false }
+        if DroneTailscalePathProbe.isOverlayCandidateIP(host) {
+            return true
+        }
+        return host.hasSuffix(".ts.net") || host.hasSuffix(".beta.tailscale.net")
+    }
+
+    /// Ingests validated learned direct endpoints (e.g. from peer discovery or `DroneHello`
+    /// hints) after verifying they belong to the pinned identity fingerprint. Merges them
+    /// into the bounded endpoint list and, when currently connected over a non-LAN/Tailscale
+    /// route, schedules make-before-break LAN promotion automatically.
+    @discardableResult
+    func learnDirectEndpoints(
+        _ endpoints: [DroneEndpoint],
+        for expectedIdentityFingerprint: String,
+        allowLoopback: Bool = false
+    ) -> [DroneEndpoint] {
+        guard let pinned = record.verifiedIdentityFingerprint,
+              !pinned.isEmpty,
+              expectedIdentityFingerprint == pinned
+        else { return [] }
+        if state.isConnected, let activePeer = connection?.peer, activePeer.identityFingerprint != pinned {
+            return []
+        }
+
+        var accepted: [DroneEndpoint] = []
+        var seen = Set<DroneEndpoint>()
+        for endpoint in endpoints.prefix(32) {
+            guard Self.isValidLearnedEndpoint(endpoint, allowLoopback: allowLoopback) else { continue }
+            guard seen.insert(endpoint).inserted else { continue }
+            accepted.append(endpoint)
+            if accepted.count >= DroneRecord.maxEndpoints { break }
+        }
+        guard !accepted.isEmpty else { return [] }
+
+        let learnedLAN = accepted.filter(\.isLANPreferred)
+        let learnedOther = accepted.filter { !$0.isLANPreferred }
+        var merged: [DroneEndpoint] = []
+        var mergedSet = Set<DroneEndpoint>()
+        func appendBounded(_ candidate: DroneEndpoint) {
+            guard merged.count < DroneRecord.maxEndpoints, mergedSet.insert(candidate).inserted else { return }
+            merged.append(candidate)
+        }
+        for endpoint in learnedLAN { appendBounded(endpoint) }
+        for endpoint in record.endpoints where endpoint.isLANPreferred { appendBounded(endpoint) }
+        if let activeEndpoint { appendBounded(activeEndpoint) }
+        for endpoint in record.endpoints { appendBounded(endpoint) }
+        for endpoint in learnedOther { appendBounded(endpoint) }
+
+        if record.endpoints != merged {
+            record.endpoints = merged
+            diagnostics.record("learned \(accepted.count) direct endpoint(s)", at: date(), category: .route)
+            onUpdate(droneID)
+        }
+
+        if state.isConnected,
+           activeEndpoint?.isLANPreferred != true,
+           let lanCandidate = learnedLAN.first ?? record.endpoints.first(where: \.isLANPreferred) {
+            probeAndPromoteLAN(lanCandidate, bypassCooldown: true)
+        }
+        return accepted
+    }
+
+    private nonisolated static func isValidLearnedEndpoint(_ endpoint: DroneEndpoint, allowLoopback: Bool) -> Bool {
+        guard (try? endpoint.validate()) != nil else { return false }
+        guard case .hostPort(let rawHost, let port) = endpoint else { return true }
+        guard port > 0 else { return false }
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        guard !host.isEmpty, !host.contains("%"), !host.utf8.contains(where: { $0 < 0x21 || $0 > 0x7E }) else { return false }
+        if host == "localhost" { return allowLoopback }
+        var v4 = in_addr()
+        if host.withCString({ Darwin.inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let value = UInt32(bigEndian: v4.s_addr)
+            if value == 0 || value == 0xFFFF_FFFF || (value & 0xF000_0000) == 0xE000_0000
+                || (value & 0xFFFF_0000) == 0xA9FE_0000 { return false }
+            return allowLoopback || (value & 0xFF00_0000) != 0x7F00_0000
+        }
+        var v6 = in6_addr()
+        if host.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            if bytes.allSatisfy({ $0 == 0 }) || bytes[0] == 0xFF || isLinkLocal { return false }
+            let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isMapped = bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF && bytes[12] == 127
+            return allowLoopback || !(isLoopback || isMapped)
+        }
+        return true
+    }
+
+    private enum HedgeStepResult: Sendable {
+        case connected(any DroneConnection)
+        case failed(any Error)
+        case hedgeTimerElapsed
+        case timerCancelled
+    }
+
+    private func connectWithPostWakeTailscaleHedge(
+        endpoint: DroneEndpoint,
+        expectedFingerprint: String?,
+        generation candidate: UInt64
+    ) async throws -> any DroneConnection {
+        let raceToken = UUID()
+        let hedgeDelay = postWakeTailscaleHedgeDelay
+        let factory = transport
+        let primaryRequest = makeTransportRequest(
+            endpoint: endpoint,
+            expectedIdentityFingerprint: expectedFingerprint,
+            requestPairing: false,
+            autoEnroll: autoEnrollPending,
+            raceToken: raceToken,
+            isUpgradeProbe: false
+        )
+        let sleepFn = timing.sleep
+
+        let outcome: Result<any DroneConnection, any Error> = await withTaskGroup(of: HedgeStepResult.self) { group in
+            var inFlight = 1
+            var launchedHedge = false
+            var terminalError: (any Error)?
+            var lastError: any Error = DroneTransportError.connectionFailed
+
+            group.addTask {
+                do { return .connected(try await factory.connect(primaryRequest)) } catch { return .failed(error) }
+            }
+            group.addTask {
+                do { try await sleepFn(hedgeDelay); return .hedgeTimerElapsed } catch { return .timerCancelled }
+            }
+
+            @MainActor func launchHedgedAttempt() {
+                guard !launchedHedge, terminalError == nil, isCurrent(candidate) else { return }
+                launchedHedge = true
+                inFlight += 1
+                diagnostics.connectAttempts += 1
+                diagnostics.record("hedging post-wake Tailscale connection to \(endpoint.displayText)", at: date(), category: .route)
+                let hedgedRequest = makeTransportRequest(
+                    endpoint: endpoint, expectedIdentityFingerprint: expectedFingerprint,
+                    requestPairing: false, autoEnroll: autoEnrollPending, raceToken: raceToken, isUpgradeProbe: false
+                )
+                group.addTask {
+                    do { return .connected(try await factory.connect(hedgedRequest)) } catch { return .failed(error) }
+                }
+            }
+
+            var winner: (any DroneConnection)?
+            while let step = await group.next() {
+                switch step {
+                case .timerCancelled: continue
+                case .hedgeTimerElapsed:
+                    if winner == nil && terminalError == nil && inFlight > 0 { launchHedgedAttempt() }
+                case .connected(let conn):
+                    inFlight -= 1
+                    if winner != nil || !isCurrent(candidate) { conn.close(); continue }
+                    winner = conn
+                    group.cancelAll()
+                case .failed(let error):
+                    inFlight -= 1
+                    guard winner == nil, !(error is CancellationError) else { continue }
+                    lastError = error
+                    if Self.issue(for: error).isTerminal { terminalError = error; group.cancelAll() } else if inFlight == 0 && !launchedHedge { launchHedgedAttempt() }
+                }
+                if winner == nil && inFlight == 0 && (launchedHedge || terminalError != nil) { group.cancelAll(); break }
+            }
+
+            if let winner { return .success(winner) }
+            return .failure(terminalError ?? lastError)
+        }
+        return try outcome.get()
     }
 }
 

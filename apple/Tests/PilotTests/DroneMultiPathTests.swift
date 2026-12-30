@@ -364,6 +364,193 @@ struct DroneMultiPathTests {
         #expect(enrolledConn.routeSnapshot?.interfaceType == .loopback)
     }
 
+    @Test("Post-wake 2s Tailscale connection hedging recovers from blackholed first attempt and stays off for fast or LAN routes")
+    @MainActor
+    func postWakeTailscaleConnectionHedging() async throws {
+        #expect(DroneWorkerSupervisor.defaultPostWakeTailscaleHedgeDelay == .seconds(2))
+        let tailscale = DroneEndpoint.hostPort(host: "100.64.0.10", port: 9_443)
+        let lan = DroneEndpoint.hostPort(host: "192.168.1.40", port: 9_443)
+        #expect(DroneWorkerSupervisor.isTailscaleEndpoint(tailscale))
+        #expect(DroneWorkerSupervisor.isTailscaleEndpoint(.hostPort(host: "mini.tailnet.ts.net", port: 9_443)))
+        #expect(!DroneWorkerSupervisor.isTailscaleEndpoint(lan))
+
+        // 1. After networkDidRecover(), first Tailscale attempt blackholes -> 2s hedge launches second attempt & wins.
+        let transport = MultiPathFakeTransport(fingerprint: "fp-wake")
+        transport.behaviorQueueByEndpoint[tailscale] = [
+            .failAfter(.zero, .disconnected), // Initial pre-wake failure puts supervisor offline with retryAttempt
+            .hangUntilCancelled, // Post-wake Attempt #1 blackholes
+            .succeed(route: nil), // Post-wake hedged Attempt #2 wins immediately
+        ]
+        var record = DroneRecord(name: "Mini", endpoints: [tailscale])
+        record.verifiedIdentityFingerprint = "fp-wake"
+
+        let supervisor = DroneWorkerSupervisor(
+            record: record,
+            transport: transport,
+            timing: DroneSupervisorTiming(
+                heartbeatInterval: .seconds(60),
+                heartbeatTimeout: .seconds(120),
+                sleep: { duration in try await Task.sleep(for: duration) }
+            ),
+            onUpdate: { _ in }
+        )
+        supervisor.postWakeTailscaleHedgeDelay = .milliseconds(60)
+        supervisor.start()
+        defer { supervisor.stop() }
+
+        #expect(await waitUntil {
+            if case .offline(_, .some) = supervisor.state { return true }
+            return false
+        })
+        let requestsBeforeWake = transport.requests.count
+        supervisor.networkDidRecover()
+
+        #expect(await waitUntil { supervisor.state.isConnected })
+        let wakeRequests = Array(transport.requests.dropFirst(requestsBeforeWake))
+        #expect(wakeRequests.count == 2)
+        #expect(wakeRequests[0].raceToken != nil)
+        #expect(wakeRequests[0].raceToken == wakeRequests[1].raceToken)
+        #expect(transport.cancelledEndpoints.contains(tailscale))
+        #expect(supervisor.diagnostics.entries.contains { $0.event.contains("hedging post-wake Tailscale") })
+
+        // 2. Fast post-wake Tailscale connect completes before hedge delay -> never spawns second attempt.
+        let fastTransport = MultiPathFakeTransport(fingerprint: "fp-fast")
+        fastTransport.behaviorQueueByEndpoint[tailscale] = [
+            .failAfter(.zero, .disconnected),
+            .succeed(route: nil),
+        ]
+        var fastRecord = DroneRecord(name: "Fast", endpoints: [tailscale])
+        fastRecord.verifiedIdentityFingerprint = "fp-fast"
+        let fastSupervisor = DroneWorkerSupervisor(
+            record: fastRecord,
+            transport: fastTransport,
+            timing: DroneSupervisorTiming(heartbeatInterval: .seconds(60), heartbeatTimeout: .seconds(120)),
+            onUpdate: { _ in }
+        )
+        fastSupervisor.postWakeTailscaleHedgeDelay = .milliseconds(120)
+        fastSupervisor.start()
+        defer { fastSupervisor.stop() }
+        #expect(await waitUntil {
+            if case .offline(_, .some) = fastSupervisor.state { return true }
+            return false
+        })
+        let beforeFastWake = fastTransport.requests.count
+        fastSupervisor.networkDidRecover()
+        #expect(await waitUntil { fastSupervisor.state.isConnected })
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(fastTransport.requests.count - beforeFastWake == 1)
+
+        // 3. Non-Tailscale LAN endpoint does NOT hedge after wake.
+        let lanTransport = MultiPathFakeTransport(fingerprint: "fp-lan")
+        lanTransport.behaviorQueueByEndpoint[lan] = [
+            .failAfter(.zero, .disconnected),
+            .hangUntilCancelled,
+        ]
+        var lanRecord = DroneRecord(name: "LAN", endpoints: [lan])
+        lanRecord.verifiedIdentityFingerprint = "fp-lan"
+        let lanSupervisor = DroneWorkerSupervisor(
+            record: lanRecord,
+            transport: lanTransport,
+            timing: DroneSupervisorTiming(heartbeatInterval: .seconds(60), heartbeatTimeout: .seconds(120)),
+            onUpdate: { _ in }
+        )
+        lanSupervisor.postWakeTailscaleHedgeDelay = .milliseconds(40)
+        lanSupervisor.start()
+        defer { lanSupervisor.stop() }
+        #expect(await waitUntil {
+            if case .offline(_, .some) = lanSupervisor.state { return true }
+            return false
+        })
+        let beforeLanWake = lanTransport.requests.count
+        lanSupervisor.networkDidRecover()
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(lanTransport.requests.count - beforeLanWake == 1)
+    }
+
+    @Test("Learned direct endpoints validate strictly, reject identity mismatches, and promote Tailscale to LAN make-before-break")
+    @MainActor
+    func learnedDirectEndpointsValidateAndPromoteToLAN() async throws {
+        // 1. Resolver validation filters malformed/disallowed/loopback/link-local and prioritizes LAN before Tailscale.
+        let validated = DroneTailscaleResolver.validateLearnedDirectEndpoints([
+            "100.64.0.10:9443",
+            "127.0.0.1:9443",
+            "169.254.1.20:9443",
+            "0.0.0.0:9443",
+            "bad host/path",
+            "192.168.1.42:9443",
+            "192.168.1.42:9443",
+            "fd7a:115c:a1e0::10",
+        ])
+        #expect(validated.map(\.host) == ["192.168.1.42", "100.64.0.10", "fd7a:115c:a1e0::10"])
+
+        // 2. End-to-end promotion on DroneStore & DroneWorkerSupervisor.
+        let dir = try makeTempDir("learned-endpoints")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let persistence = DroneRegistryPersistence(url: dir.appendingPathComponent("drones.json"))
+
+        let tailscale = DroneEndpoint.hostPort(host: "100.64.0.10", port: 9_443)
+        let learnedLAN = DroneEndpoint.hostPort(host: "192.168.1.42", port: 9_443)
+        var saved = DroneRecord(name: "Mini", endpoints: [tailscale])
+        saved.verifiedIdentityFingerprint = "fp-mini"
+        try persistence.save([saved])
+
+        let lanRoute = DroneTransportRouteSnapshot(
+            interfaceType: .wiredEthernet,
+            interfaceName: "en0",
+            isConstrained: false,
+            isExpensive: false,
+            usedPeerToPeer: false,
+            remoteIPFamily: .ipv4,
+            interfaceMTU: 1_500
+        )
+        let transport = MultiPathFakeTransport(fingerprint: "fp-mini")
+        transport.behaviorByEndpoint[tailscale] = .succeed(route: nil)
+        transport.behaviorByEndpoint[learnedLAN] = .pausedUntilReleased(route: lanRoute)
+
+        let store = DroneStore(
+            persistence: persistence,
+            transport: transport,
+            discovery: DroneDiscovery(allowsNetwork: false),
+            timing: DroneSupervisorTiming(
+                heartbeatInterval: .seconds(60),
+                heartbeatTimeout: .seconds(120),
+                upgradeProbeCooldown: .zero
+            )
+        )
+        store.start()
+        defer { store.stop() }
+
+        #expect(await waitUntil { store.states[saved.id]?.isConnected == true })
+        let tailscaleConn = try #require(transport.createdConnections.first)
+        let initialGeneration = try #require(store.diagnostics[saved.id]?.generation)
+
+        // Mismatched identity fingerprint MUST be rejected fail-closed with zero upgrade probe.
+        let supervisor = try #require(store.supervisors[saved.id])
+        let rejected = supervisor.learnDirectEndpoints([learnedLAN], for: "wrong-fingerprint")
+        #expect(rejected.isEmpty)
+        #expect(!transport.hasPausedUpgradeProbe(for: learnedLAN))
+
+        // Valid learned LAN endpoint via DroneStore merges endpoints and starts make-before-break LAN probe.
+        let learned = store.learnDirectEndpoints(
+            ["127.0.0.1:9443", "192.168.1.42:9443", "invalid host"],
+            for: saved.id
+        )
+        #expect(learned == [learnedLAN])
+        #expect(store.records.first?.endpoints == [learnedLAN, tailscale])
+        #expect(await waitUntil { transport.hasPausedUpgradeProbe(for: learnedLAN) })
+        // Active Tailscale connection remains untouched while LAN probe authenticates.
+        #expect(tailscaleConn.closeCount == 0)
+        #expect(store.diagnostics[saved.id]?.generation == initialGeneration)
+
+        // Release LAN probe -> promotes make-before-break and closes old Tailscale connection.
+        transport.releasePausedUpgradeProbe(for: learnedLAN)
+        #expect(await waitUntil { store.diagnostics[saved.id]?.lastEndpoint == learnedLAN })
+        #expect(store.states[saved.id]?.isConnected == true)
+        #expect((store.diagnostics[saved.id]?.generation ?? 0) > initialGeneration)
+        #expect(store.diagnostics[saved.id]?.routeSnapshot == lanRoute)
+        #expect(await waitUntil { tailscaleConn.closeCount > 0 })
+    }
+
     private func allocateClosedLoopbackPort() throws -> UInt16 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         try #require(fd >= 0)
@@ -437,6 +624,7 @@ private final class MultiPathFakeTransport: DroneTransportFactory {
 
     let fingerprint: String
     var behaviorByEndpoint: [DroneEndpoint: Behavior] = [:]
+    var behaviorQueueByEndpoint: [DroneEndpoint: [Behavior]] = [:]
     private(set) var requests: [DroneTransportRequest] = []
     private(set) var requestTimestamps: [ContinuousClock.Instant] = []
     private(set) var startedEndpoints: [DroneEndpoint] = []
@@ -472,7 +660,14 @@ private final class MultiPathFakeTransport: DroneTransportFactory {
         maxConcurrentConnects = max(maxConcurrentConnects, activeConnects)
         defer { activeConnects -= 1 }
 
-        switch behaviorByEndpoint[request.endpoint] ?? .failAfter(.zero, .connectionFailed) {
+        let behavior: Behavior
+        if var queue = behaviorQueueByEndpoint[request.endpoint], !queue.isEmpty {
+            behavior = queue.removeFirst()
+            behaviorQueueByEndpoint[request.endpoint] = queue
+        } else {
+            behavior = behaviorByEndpoint[request.endpoint] ?? .failAfter(.zero, .connectionFailed)
+        }
+        switch behavior {
         case .succeed(let route):
             let conn = MultiPathFakeConnection(fingerprint: fingerprint, routeSnapshot: route)
             createdConnections.append(conn)
