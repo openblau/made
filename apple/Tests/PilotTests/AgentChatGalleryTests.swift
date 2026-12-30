@@ -98,19 +98,19 @@ struct AgentChatGalleryTests {
                 }
             }
         }
-        // Distinct user shell themes produce distinct text and bubble colorways.
+        // Shell themes color the text; the surfaces stay neutral under all of them.
         #expect(darkPrimaryByTheme["Gruvbox Dark"] == 0xEBDBB2)
         #expect(darkPrimaryByTheme["Catppuccin Mocha"] == 0xCDD6F4)
         #expect(darkPrimaryByTheme["Tokyo Night"] == 0xC0CAF5)
-        #expect(darkBubbleByTheme["Gruvbox Dark"] != darkBubbleByTheme["Catppuccin Mocha"])
+        #expect(Set(darkBubbleByTheme.values) == [0x383838])
     }
 
-    @Test("Agent chat containers render without decorative border strokes")
-    func containersHaveNoBorderStrokes() {
-        #expect(ActivityCardView().chrome.border == nil)
+    @Test("Cards share one hairline; prompts and chips have none")
+    func containersShareOneHairline() {
+        #expect(ActivityCardView().chrome.border == .cardBorder)
+        #expect(ApprovalCardView().surface.border == .cardBorder)
+        #expect(ApprovalCardView().inputSurface.border == .cardBorder)
         #expect(UserBubbleCellView().bubble.border == nil)
-        #expect(ApprovalCardView().surface.border == nil)
-        #expect(ApprovalCardView().inputSurface.border == nil)
         #expect(AgentChipView().surface.border == nil)
         let inspectorChip = AgentInspectorChip(title: "truncated", identifier: "truncated", help: nil)
         inspectorChip.updateLayer()
@@ -155,7 +155,7 @@ struct AgentChatGalleryTests {
 
     // MARK: - Activity cards
 
-    @Test("Live group with 9 steps streams newest at the bottom with a live line", arguments: widths)
+    @Test("Live group with 9 steps streams newest at the bottom; the running row says what happens now", arguments: widths)
     func liveGroupWithNineSteps(width: CGFloat) async throws {
         let fixture = Gallery.steps(count: 9, failing: [4], runningLast: true)
         let group = Gallery.group(fixture.items, state: .live, liveStatus: "Running bun test transport")
@@ -165,11 +165,14 @@ struct AgentChatGalleryTests {
             let steps = visibleSteps(in: card)
             #expect(steps.count == 9)
             #expect(steps.last?.item?.id == fixture.items.last?.id, "The newest step must be at the bottom")
-            #expect(!card.liveLine.isHidden)
-            #expect(card.liveLine.text == "Running bun test transport")
-            #expect(!card.header.failedLabel.isHidden)
-            #expect(card.header.failedLabel.stringValue.hasSuffix("1 failed"))
-            #expect(card.header.durationLabel.stringValue.hasSuffix("1m 30s"))
+            #expect(steps.last?.verbLabel.stringValue == "Run" && steps.last?.label.stringValue == "bun test transport")
+            #expect(steps.last?.dot.isHidden == false)
+            #expect(Set(steps.map(\.label.frame.minX)).count == 1, "Subjects share one column")
+            #expect(card.liveLine.isHidden, "The running row already carries the status")
+            #expect(card.accessibilityLabel()?.contains("Running bun test transport") == true)
+            #expect(!card.chrome.isHidden && card.chrome.separators.count == 8)
+            #expect(card.header.countsLabel.stringValue == "9 steps, 1 failed")
+            #expect(card.header.durationLabel.stringValue == "1m 30s")
             try await capture(host, name: "activity-live-9-\(Int(width))-\(dark ? "dark" : "light")")
         }
     }
@@ -186,10 +189,28 @@ struct AgentChatGalleryTests {
             #expect(steps.first?.retryButton.isHidden == false)
             #expect(steps.first?.errorLabel.stringValue.contains("2 tests failed") == true)
             #expect(card.liveLine.isHidden)
-            #expect(card.header.failedLabel.stringValue.hasSuffix("1 failed"))
+            #expect(card.header.countsLabel.stringValue == "9 steps, 1 failed")
+            #expect(steps.first?.statusLabel.stringValue == "Failed")
             try await capture(host, name: "activity-settled-failure-\(Int(width))-\(dark ? "dark" : "light")")
             let (expanded, _) = try renderCard(group, expandedOverride: true, verbs: fixture.verbs, width: width, dark: dark)
             #expect(visibleSteps(in: expanded).count == 9)
+        }
+    }
+
+    @Test("Auto-approved commands are counted in the header and marked on their rows", arguments: widths)
+    func autoApprovedSteps(width: CGFloat) async throws {
+        let fixture = Gallery.steps(count: 9, failing: [], runningLast: false)
+        var group = Gallery.group(fixture.items, state: .settled)
+        group.autoApprovedCalls = ["t1", "t5"]
+        for dark in [false, true] {
+            let (card, _) = try renderCard(group, verbs: fixture.verbs, width: width, dark: dark)
+            #expect(card.header.countsLabel.stringValue == (width < 400 ? "9 steps" : "9 steps, 2 commands auto-approved"))
+            #expect(card.chrome.isHidden, "A collapsed group is one plain line")
+            let (expanded, host) = try renderCard(group, expandedOverride: true, verbs: fixture.verbs, width: width, dark: dark)
+            let marked = visibleSteps(in: expanded).filter { $0.statusLabel.stringValue == "Auto-approved" && !$0.statusLabel.isHidden }
+            #expect(marked.map(\.label.stringValue) == ["git status", "bun test transport"])
+            #expect(marked.allSatisfy { !$0.dot.isHidden && $0.accessibilityLabel()?.contains("Auto-approved") == true })
+            try await capture(host, name: "activity-auto-approved-\(Int(width))-\(dark ? "dark" : "light")")
         }
     }
 
@@ -231,17 +252,23 @@ struct AgentChatGalleryTests {
         #expect(visibleSteps(in: collapsed).count == 6)
     }
 
-    @Test("The header never truncates failed, stopped, or duration before the summary")
+    @Test("A header drops the auto-approved count first, then truncates its summary, and always keeps failed, stopped, and duration")
     func headerTruncationOrder() {
         let parts = ActivityHeaderParts(summary: "Explored a very long repository name that keeps going", steps: "12 steps",
-                                        failed: "2 failed", stopped: "1 stopped", duration: "1m 42s")
-        let frames = ActivityHeaderView.labelFrames(parts: parts, width: 300, height: 24)
+                                        approved: "6 commands auto-approved", failed: "2 failed", stopped: "1 stopped", duration: "1m 42s")
         let font = ActivityHeaderView.detailFont
-        #expect(frames[2].width == AgentChatText.width(" · 2 failed", font: font))
-        #expect(frames[3].width == AgentChatText.width(" · 1 stopped", font: font))
-        #expect(frames[4].width == AgentChatText.width(" · 1m 42s", font: font))
-        #expect(frames[0].width < AgentChatText.width(parts.summary, font: ActivityHeaderView.summaryFont))
-        #expect(frames.last.map(\.maxX) ?? 0 <= 300)
+        let summary = AgentChatText.width(parts.summary, font: ActivityHeaderView.summaryFont)
+        let wide = ActivityHeaderView.labelFrames(parts: parts, width: 900, height: 24)
+        #expect(wide.parts.counts == "12 steps, 6 commands auto-approved, 2 failed, 1 stopped")
+        #expect(wide.summary.width == summary)
+        for (width, counts) in [(360, "12 steps, 2 failed, 1 stopped"), (240, "2 failed, 1 stopped")] as [(CGFloat, String)] {
+            let frames = ActivityHeaderView.labelFrames(parts: parts, width: width, height: 24)
+            #expect(frames.parts.counts == counts)
+            #expect(frames.counts.width == AgentChatText.width(counts, font: font))
+            #expect(frames.duration.width == AgentChatText.width("1m 42s", font: font))
+            #expect(frames.summary.width < summary && frames.summary.maxX < frames.counts.minX)
+            #expect(frames.trailingEdge <= width)
+        }
     }
 
     @Test("A live card grows from 3 to 9 steps and settles at 360 pt without clipping")
@@ -345,7 +372,7 @@ struct AgentChatGalleryTests {
             }
         }
         let (card, _) = try renderCard(group, verbs: verbs, width: 560, dark: false, actions: actions)
-        var other = Gallery.group(Gallery.steps(count: 4, failing: [], runningLast: true).items, state: .live, liveStatus: "Running tests")
+        var other = Gallery.group(Gallery.steps(count: 4, failing: [], runningLast: false).items, state: .live, liveStatus: "Running tests")
         other.id = "activity-other"
         card.configure(group: other, expandedOverride: nil, showAll: false, now: Gallery.at(90), actions: actions)
         #expect(card.liveLine.text == "Running tests", "A reused card never shows another group's live line")
@@ -375,7 +402,8 @@ struct AgentChatGalleryTests {
                 step.configure(item: item, verb: verb, actions: actions)
                 step.setHovering(true)
                 let host = try mount(step, height: ActivityStepView.height(item: item, verb: verb, width: width), width: width, dark: dark)
-                #expect(step.label.stringValue == redactInline(verb.settled))
+                #expect(step.verbLabel.stringValue == "Run")
+                #expect(step.label.stringValue == redactInline("curl -H 'Authorization: Bearer \(secret)'"))
                 #expect(step.toolTip == redactInline(command))
                 #expect(!step.copyButton.isHidden)
                 step.copyButton.performClick(nil)
@@ -489,14 +517,20 @@ struct AgentChatGalleryTests {
             card.frame = host.bounds
             layout(host)
             try expectFits(card, height: height, "approval \(width)")
-            let titles = card.optionButtons.map(\.title) + [card.cancelButton.title]
-            #expect(titles == ["Allow", "Always allow for this session", "Reject", "Cancel Request"])
+            #expect(card.optionButtons.map(\.title) == ["Allow", "Always allow for this session", "Reject"])
+            #expect(card.cancelButton.isHidden, "Reject already declines, so Cancel Request stays in the context menu")
             #expect(card.content?.defaultOptionID == "allow")
             #expect(card.optionButtons[1].bezelColor == nil, "allow_always is never primary")
             #expect(card.optionButtons.allSatisfy { $0.keyEquivalent.isEmpty })
             #expect(card.headerLabel.stringValue.hasSuffix("· 2 more"))
             let frames = ApprovalCardView.frames(content: try #require(card.content), width: width)
-            #expect(frames.buttonsVertical == (width < 500))
+            #expect(frames.buttons.count == 3)
+            for (index, frame) in frames.buttons.enumerated() {
+                #expect(card.bounds.contains(frame))
+                #expect(!frames.buttons[..<index].contains { $0.intersects(frame) })
+            }
+            // The agent's first option is rightmost in a row and on top in a stack.
+            #expect(frames.buttonsVertical ? frames.buttons[0].minY < frames.buttons[1].minY : frames.buttons[0].maxX == width - ApprovalCardView.padding.width)
             #expect(card.inputText.string == redactOutput(shown, maximumLines: nil).text)
             let responder = window.firstResponder as? NSView
             #expect(responder.map { $0 === card || $0.isDescendant(of: card) } != true, "The card must never take focus by itself")
@@ -511,7 +545,9 @@ struct AgentChatGalleryTests {
             #expect(window.makeFirstResponder(nil) && window.makeFirstResponder(card))
             card.keyDown(with: try returnKey())
             #expect(chosen == ["allow"])
-            card.cancelButton.performClick(nil)
+            let menu = try #require(card.menu)
+            #expect(menu.items.map(\.title) == ["Cancel Request"])
+            menu.performActionForItem(at: 0)
             #expect(cancelled == 1)
             if card.content?.revealedInput != nil {
                 card.toggleReveal()
@@ -520,6 +556,48 @@ struct AgentChatGalleryTests {
                 card.toggleReveal()
             }
         }
+    }
+
+    @Test("An ordinary command asks in one line with its buttons beside it; without a way to decline the card adds Cancel Request")
+    func compactApproval() async throws {
+        let command = "cargo run -p orbit -- --help"
+        let verb = AgentToolVerb(glyph: .shell, live: "Running " + command, settled: "Ran " + command, detail: nil, exactInput: command)
+        let options: [ACPPermissionRequest.Option] = [
+            .init(id: "allow", name: "Allow", kind: .allowOnce), .init(id: "always", name: "Always Allow", kind: .allowAlways),
+            .init(id: "deny", name: "Deny", kind: .rejectOnce),
+        ]
+        let context = ApprovalCardView.Context(place: "orbit-app", isRootAgent: true)
+        for title in [command, "`\(command)`", "Bash", ""] {
+            var approval = Gallery.approval(options: options)
+            approval.title = title
+            let content = ApprovalCardView.content(approval: approval, verb: verb, moreCount: 0, unredactedInput: command, context: context)
+            #expect(content.title == "Run a command in orbit-app?", "A title that only repeats the command says nothing new")
+            #expect(content.header.isEmpty && content.verbLine == nil && content.maskedInput == command)
+        }
+        var approval = Gallery.approval(options: options)
+        approval.title = "Print the help text"
+        #expect(ApprovalCardView.content(approval: approval, verb: verb, moreCount: 0, unredactedInput: command, context: context).title
+            == "Print the help text")
+        approval.title = command
+        for dark in [false, true] {
+            let card = ApprovalCardView()
+            card.configure(approval: approval, verb: verb, moreCount: 0, onChoose: { _ in }, onCancelRequest: {},
+                           unredactedInput: command, context: context)
+            let height = ApprovalCardView.height(approval: approval, verb: verb, width: 620, unredactedInput: command, context: context)
+            let host = try mount(card, height: height, width: 620, dark: dark)
+            #expect(height < 70)
+            #expect(card.optionButtons.allSatisfy { $0.frame.minX > card.titleLabel.frame.maxX && $0.frame.minX > card.inputScroll.frame.maxX })
+            #expect(card.optionButtons[0].frame.minX > card.optionButtons[2].frame.maxX)
+            #expect(card.optionButtons[0].isPrimary && !card.optionButtons[1].isPrimary)
+            try await capture(host, name: "approval-command-620-\(dark ? "dark" : "light")")
+        }
+        approval.options.removeLast()
+        let content = ApprovalCardView.content(approval: approval, verb: verb, moreCount: 0, unredactedInput: command, context: context)
+        #expect(content.showsCancel && ApprovalCardView.frames(content: content, width: 620).buttons.count == 3)
+        // A command that needs more than its line is always shown in full, above the buttons.
+        let long = String(repeating: "echo reviewed && ", count: 20) + "rm -rf build"
+        let full = ApprovalCardView.content(approval: approval, verb: verb, moreCount: 0, unredactedInput: long, context: context)
+        #expect(full.maskedInput == long && ApprovalCardView.frames(content: full, width: 620).hasInputWell)
     }
 
     @Test("Return never chooses allow_always, an exit-plan option, or any option of a switch_mode request")
@@ -652,6 +730,29 @@ struct AgentChatGalleryTests {
             #expect(cell.messageLabel.isSelectable)
             try await capture(host, name: "user-\(Int(width))-\(dark ? "dark" : "light")")
         }
+    }
+
+    @Test("A queued prompt is an outline with a caption and a way to take it back", arguments: widths)
+    func queuedBubble(width: CGFloat) async throws {
+        let item = AgentChatItem(id: "queued", content: .user("Then update the changelog."))
+        var removed = 0
+        var actions = AgentChatRowActions()
+        actions.removeQueued = { removed += 1 }
+        for dark in [false, true] {
+            let cell = UserBubbleCellView()
+            cell.configure(item: item, actions: actions, caption: "Queued for after this turn", isQueued: true)
+            let height = UserBubbleCellView.height(item: item, width: width, caption: "Queued for after this turn", isQueued: true)
+            let host = try mount(cell, height: height, width: width, dark: dark)
+            #expect(cell.bubble.fill == nil && cell.bubble.border != nil)
+            #expect(cell.captionLabel.stringValue == "Queued for after this turn")
+            let remove = try #require(cell.removeButton)
+            #expect(remove.frame.minX >= cell.captionLabel.frame.maxX && remove.accessibilityLabel() == "Remove queued message")
+            remove.performClick(nil)
+            try await capture(host, name: "queued-\(Int(width))-\(dark ? "dark" : "light")")
+            cell.configure(item: item, actions: actions)
+            #expect(cell.removeButton == nil && cell.bubble.fill == .userBubble, "A reused cell drops the queued look")
+        }
+        #expect(removed == 2)
     }
 
     @Test("Notices offer Send again only for failed turns; plan rows summarize progress and open the Inspector")

@@ -94,7 +94,7 @@ final class AgentChatComposerTextView: NSTextView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard string.isEmpty else { return }
-        (placeholder as NSString).draw(at: NSPoint(x: textContainerInset.width + 4, y: textContainerInset.height), withAttributes: [
+        (placeholder as NSString).draw(at: NSPoint(x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5), y: textContainerInset.height), withAttributes: [
             .font: font ?? NSFont.systemFont(ofSize: 13),
             .foregroundColor: AgentChatPalette.color(.textMuted),
         ])
@@ -171,16 +171,16 @@ final class AgentChatSendButton: NSButton {
         case .queue: ("text.badge.plus", "Queue for next turn", "Queue for after this turn (Return)")
         }
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         isEnabled = enabled
-        contentTintColor = enabled ? AgentChatPalette.color(.thread) : AgentChatPalette.color(.textMuted)
+        contentTintColor = enabled ? .alternateSelectedControlTextColor : AgentChatPalette.color(.textMuted)
         setAccessibilityLabel(label)
         toolTip = tip
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill: NSColor = isEnabled ? AgentChatPalette.color(.live) : .labelColor.withAlphaComponent(0.07)
+        let fill: NSColor = isEnabled ? .controlAccentColor : AgentChatPalette.color(.control)
         (isHighlighted ? fill.withAlphaComponent(0.75) : fill).setFill()
         NSBezierPath(ovalIn: bounds).fill()
         super.draw(dirtyRect)
@@ -219,20 +219,18 @@ final class AgentChatStopButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill = AgentChatPalette.color(.hover).withAlphaComponent(isHighlighted ? 0.95 : 0.7)
-        fill.setFill()
+        let fill = AgentChatPalette.color(.control)
+        (isHighlighted ? fill.withAlphaComponent(0.75) : fill).setFill()
         NSBezierPath(ovalIn: bounds).fill()
         super.draw(dirtyRect)
     }
 }
 
-/// "Steering current run" or "Queued for next turn" (removable), shown in the
-/// composer because the placeholder's contrast is too low to carry the state.
+/// "Steering current run", shown in the composer because the placeholder's
+/// contrast is too low to carry the state.
 @MainActor
 final class AgentChatComposerChip: NSView {
     let label = NSTextField(labelWithString: "")
-    let removeButton = NSButton()
-    var onRemove: () -> Void = {}
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -241,44 +239,26 @@ final class AgentChatComposerChip: NSView {
         setAccessibilityRole(.staticText)
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        removeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Remove queued message")
-        removeButton.isBordered = false
-        removeButton.imagePosition = .imageOnly
-        removeButton.target = self
-        removeButton.action = #selector(remove)
-        removeButton.setAccessibilityIdentifier("agent-chat.composer-chip.remove")
-        let stack = NSStackView(views: [label, removeButton])
-        stack.orientation = .horizontal
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        addSubview(label)
+        label.cockpitPinToEdges(of: self)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    /// `detail` (redacted) is the tooltip, e.g. the queued text.
-    func update(text: String, detail: String?, removable: Bool) {
+    /// `detail` (redacted) is the tooltip, e.g. the text being sent.
+    func update(text: String, detail: String?) {
         label.stringValue = text
         label.font = PilotTypography.font(size: 11, weight: .medium)
         label.textColor = AgentChatPalette.color(.live)
         label.toolTip = detail
-        removeButton.isHidden = !removable
         setAccessibilityLabel(text)
         setAccessibilityHelp(detail)
     }
-
-    @objc private func remove() { onRemove() }
 }
 
-/// "Auto-approve" (label and small switch) at the top right of the composer,
-/// opposite the Steer / Queue chip. Shown only while a session is up; the
-/// session owns the state and asks before it turns on.
+/// "Auto-approve" (small switch and label) beside the attachment button.
+/// Shown only while a session is up; the session owns the state and asks
+/// before it turns on.
 @MainActor
 final class AgentChatAutoApproveControl: NSView {
     static let title = "Auto-approve"
@@ -302,7 +282,7 @@ final class AgentChatAutoApproveControl: NSView {
         toggle.setAccessibilityHelp(Self.tip)
         let click = NSClickGestureRecognizer(target: self, action: #selector(labelClicked))
         label.addGestureRecognizer(click)
-        let stack = NSStackView(views: [label, toggle])
+        let stack = NSStackView(views: [toggle, label])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6
@@ -337,7 +317,7 @@ final class AgentChatAutoApproveControl: NSView {
     }
 
     func updateFont() {
-        label.font = PilotTypography.font(size: 11, weight: .medium)
+        label.font = PilotTypography.font(size: 13)
     }
 
     @objc private func toggled() { onToggle(toggle.state == .on) }

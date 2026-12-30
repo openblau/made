@@ -36,7 +36,7 @@ enum AgentProseRenderer {
     }
 
     static let allowedLinkSchemes: Set<String> = ["http", "https", "mailto"]
-    static let bodySize: CGFloat = 15
+    static let bodySize: CGFloat = 14
     static let codeSize: CGFloat = 13
     static let blockInset: CGFloat = 10
     static let blockPadding: CGFloat = 6
@@ -630,15 +630,20 @@ final class UserBubbleCellView: NSTableCellView {
     static let maximumWidthFraction: CGFloat = 0.75
     static let sideInset = AgentChatTimelineLayout.rowInset
     static let verticalInset: CGFloat = 4
-    static let horizontalPadding: CGFloat = 12
-    static let verticalPadding: CGFloat = 8
-    static let attachmentHeight: CGFloat = 24
-    static let thumbnailSize = NSSize(width: 28, height: 24)
+    static let horizontalPadding: CGFloat = 14
+    static let verticalPadding: CGFloat = 10
+    static let attachmentHeight: CGFloat = 26
+    static let attachmentInset: CGFloat = 5
+    static let attachmentGap: CGFloat = 6
+    static let thumbnailSize = NSSize(width: 20, height: 16)
+    static let removeSize: CGFloat = 16
 
-    let bubble = AgentChatSurfaceView(fill: .userBubble, cornerRadius: 14)
+    let bubble = AgentChatSurfaceView(fill: .userBubble, cornerRadius: 16)
     let messageLabel = AgentChatText.makeLabel(wrapping: true, selectable: true)
     let captionLabel = AgentChatText.makeLabel()
-    private var attachmentViews: [(image: NSImageView, name: NSTextField)] = []
+    /// Takes a queued prompt back; exists only while one waits.
+    private(set) var removeButton: AgentChatClosureButton?
+    private var attachmentViews: [(chip: AgentChatSurfaceView, image: NSImageView, name: NSTextField)] = []
     private var item: AgentChatItem?
     private var caption: String?
 
@@ -660,9 +665,10 @@ final class UserBubbleCellView: NSTableCellView {
 
     private struct Layout {
         var bubble: NSRect
-        var attachments: [(image: NSRect?, name: NSRect)]
+        var attachments: [(chip: NSRect, image: NSRect?, name: NSRect)]
         var message: NSRect?
         var caption: NSRect?
+        var remove: NSRect?
         var height: CGFloat
     }
 
@@ -684,7 +690,7 @@ final class UserBubbleCellView: NSTableCellView {
         redactInline(String(attachment.name.prefix(256)))
     }
 
-    private static func layout(item: AgentChatItem, width: CGFloat, caption: String?) -> Layout {
+    private static func layout(item: AgentChatItem, width: CGFloat, caption: String?, isQueued: Bool) -> Layout {
         let font = AgentChatText.font(AgentProseRenderer.bodySize)
         let nameFont = AgentChatText.font(12)
         let maximumContent = max(1, floor((width - sideInset * 2) * maximumWidthFraction) - horizontalPadding * 2)
@@ -695,24 +701,26 @@ final class UserBubbleCellView: NSTableCellView {
         var rows: [(hasImage: Bool, width: CGFloat)] = []
         for attachment in item.attachments {
             let hasImage = attachment.thumbnail != nil
-            let lead = hasImage ? thumbnailSize.width + 6 : 0
-            let rowWidth = min(maximumContent, lead + AgentChatText.width(attachmentName(attachment), font: nameFont))
+            let lead = attachmentInset + (hasImage ? thumbnailSize.width + attachmentGap : attachmentInset)
+            let rowWidth = min(maximumContent, lead + AgentChatText.width(attachmentName(attachment), font: nameFont) + attachmentInset * 2)
             rows.append((hasImage, rowWidth))
             contentWidth = max(contentWidth, rowWidth)
         }
         let bubbleWidth = contentWidth + horizontalPadding * 2
         var y = verticalPadding
-        var attachments: [(image: NSRect?, name: NSRect)] = []
+        var attachments: [(chip: NSRect, image: NSRect?, name: NSRect)] = []
         let nameHeight = AgentChatText.lineHeight(nameFont)
         for row in rows {
-            let image = row.hasImage ? NSRect(origin: NSPoint(x: horizontalPadding, y: y), size: thumbnailSize) : nil
-            let lead = row.hasImage ? thumbnailSize.width + 6 : 0
-            let name = NSRect(x: horizontalPadding + lead, y: y + (attachmentHeight - nameHeight) / 2,
-                              width: max(0, row.width - lead), height: nameHeight)
-            attachments.append((image, name))
+            // The thumbnail and the name sit inside their chip.
+            let image = row.hasImage ? NSRect(origin: NSPoint(x: attachmentInset, y: (attachmentHeight - thumbnailSize.height) / 2),
+                                              size: thumbnailSize) : nil
+            let lead = attachmentInset + (row.hasImage ? thumbnailSize.width + attachmentGap : attachmentInset)
+            let name = NSRect(x: lead, y: (attachmentHeight - nameHeight) / 2,
+                              width: max(0, row.width - lead - attachmentInset * 2), height: nameHeight)
+            attachments.append((NSRect(x: horizontalPadding, y: y, width: row.width, height: attachmentHeight), image, name))
             y += attachmentHeight + 4
         }
-        if !rows.isEmpty { y += message.isEmpty ? -4 : 2 }
+        if !rows.isEmpty { y += message.isEmpty ? -4 : 4 }
         var messageFrame: NSRect?
         if !message.isEmpty {
             messageFrame = NSRect(x: horizontalPadding, y: y, width: messageWidth, height: messageHeight)
@@ -722,22 +730,33 @@ final class UserBubbleCellView: NSTableCellView {
         let bubbleFrame = NSRect(x: max(sideInset, width - sideInset - bubbleWidth), y: verticalInset,
                                  width: bubbleWidth, height: bubbleHeight)
         var height = bubbleHeight + verticalInset * 2
-        var captionFrame: NSRect?
+        var captionFrame: NSRect?, removeFrame: NSRect?
         if let caption, !caption.isEmpty {
             let lineHeight = AgentChatText.lineHeight(captionFont)
-            let available = max(1, width - sideInset * 2)
+            let removeWidth = isQueued ? removeSize + 2 : 0
+            let available = max(1, width - sideInset * 2 - removeWidth)
             let captionWidth = min(available, ceil(AgentChatText.width(caption, font: captionFont)) + 2)
-            captionFrame = NSRect(x: width - sideInset - captionWidth, y: bubbleFrame.maxY + 2, width: captionWidth, height: lineHeight)
-            height += lineHeight + 2
+            let y = bubbleFrame.maxY + 4
+            captionFrame = NSRect(x: width - sideInset - removeWidth - captionWidth, y: y, width: captionWidth, height: lineHeight)
+            if isQueued {
+                removeFrame = NSRect(x: width - sideInset - removeSize, y: y + (lineHeight - removeSize) / 2, width: removeSize, height: removeSize)
+            }
+            height += lineHeight + 4
         }
-        return Layout(bubble: bubbleFrame, attachments: attachments, message: messageFrame, caption: captionFrame, height: height)
+        return Layout(bubble: bubbleFrame, attachments: attachments, message: messageFrame, caption: captionFrame, remove: removeFrame,
+                      height: height)
     }
 
     /// `item.content` is `.user`; attachments come from `item.attachments`.
-    /// `caption` (muted, beneath the bubble) marks a pending or delivered steer.
-    func configure(item: AgentChatItem, actions: AgentChatRowActions, caption: String? = nil) {
+    /// `caption` (muted, beneath the bubble) marks a pending or delivered steer
+    /// or a queued prompt. A queued prompt is only an outline: the agent hasn't
+    /// seen it, and it can be removed.
+    func configure(item: AgentChatItem, actions: AgentChatRowActions, caption: String? = nil, isQueued: Bool = false) {
         self.item = item
         self.caption = caption
+        bubble.fill = isQueued ? nil : .userBubble
+        bubble.border = isQueued ? .control : nil
+        updateRemoveButton(isQueued ? actions.removeQueued : nil)
         AgentChatText.apply(captionLabel, text: caption ?? "", font: Self.captionFont, color: .textMuted)
         captionLabel.isHidden = (caption ?? "").isEmpty
         let message = Self.text(item)
@@ -745,38 +764,61 @@ final class UserBubbleCellView: NSTableCellView {
         messageLabel.isHidden = message.isEmpty
         while attachmentViews.count > item.attachments.count {
             let removed = attachmentViews.removeLast()
-            removed.image.removeFromSuperview()
-            removed.name.removeFromSuperview()
+            removed.chip.removeFromSuperview()
         }
         while attachmentViews.count < item.attachments.count {
             let image = NSImageView()
             image.imageScaling = .scaleProportionallyUpOrDown
             let name = AgentChatText.makeLabel()
-            bubble.addSubview(image)
-            bubble.addSubview(name)
-            attachmentViews.append((image, name))
+            let chip = AgentChatSurfaceView(fill: .control, cornerRadius: 7)
+            chip.addSubview(image)
+            chip.addSubview(name)
+            bubble.addSubview(chip)
+            attachmentViews.append((chip, image, name))
         }
         for (attachment, views) in zip(item.attachments, attachmentViews) {
             views.image.image = attachment.thumbnail.flatMap(NSImage.init(data:))
             views.image.isHidden = views.image.image == nil
-            AgentChatText.apply(views.name, text: Self.attachmentName(attachment), font: AgentChatText.font(12), color: .textMuted)
+            AgentChatText.apply(views.name, text: Self.attachmentName(attachment), font: AgentChatText.font(12), color: .textPrimary)
             views.name.toolTip = Self.attachmentName(attachment)
         }
         setAccessibilityLabel("You: " + redactInline(String(message.prefix(400))) + (caption.map { ". " + $0 } ?? ""))
         needsLayout = true
     }
 
-    static func height(item: AgentChatItem, width: CGFloat, caption: String? = nil) -> CGFloat {
-        layout(item: item, width: width, caption: caption).height
+    private func updateRemoveButton(_ remove: (() -> Void)?) {
+        guard let remove else {
+            removeButton?.removeFromSuperview()
+            removeButton = nil
+            return
+        }
+        let button = removeButton ?? AgentChatClosureButton(title: "")
+        button.onPress = remove
+        guard removeButton == nil else { return }
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
+        button.contentTintColor = AgentChatPalette.color(.textMuted)
+        button.toolTip = "Remove queued message"
+        button.setAccessibilityLabel("Remove queued message")
+        button.setAccessibilityIdentifier("agent-chat.queued.remove")
+        addSubview(button)
+        removeButton = button
+    }
+
+    static func height(item: AgentChatItem, width: CGFloat, caption: String? = nil, isQueued: Bool = false) -> CGFloat {
+        layout(item: item, width: width, caption: caption, isQueued: isQueued).height
     }
 
     override func layout() {
         super.layout()
         guard let item else { return }
-        let layout = Self.layout(item: item, width: bounds.width, caption: caption)
+        let layout = Self.layout(item: item, width: bounds.width, caption: caption, isQueued: removeButton != nil)
         captionLabel.frame = layout.caption ?? .zero
+        removeButton?.frame = layout.remove ?? .zero
         bubble.frame = layout.bubble
         for (frames, views) in zip(layout.attachments, attachmentViews) {
+            views.chip.frame = frames.chip
             views.image.frame = frames.image ?? .zero
             views.name.frame = frames.name
         }

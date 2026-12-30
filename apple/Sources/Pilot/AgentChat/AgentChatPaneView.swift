@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// The agent chat pane. The registry owns the ACP process; this controller
 /// owns the attached presentation: the projected timeline
 /// (`AgentChatTimelineTable`), the Inspector overlay, the docked approval
-/// card, and the composer with Stop / Steer / Queue.
+/// card, the agent's questions, and the composer with Stop / Steer / Queue.
 @MainActor
 final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneContextUpdating,
     PilotPaneInputFocusing, NSTextViewDelegate {
@@ -19,7 +19,9 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     let stopButton = AgentChatStopButton()
     let composerChip = AgentChatComposerChip()
     let autoApproveControl = AgentChatAutoApproveControl()
-    /// Steer / Queue chip at the left, Auto-approve at the right, above the input.
+    let questions = AgentQuestionPresenter()
+    /// The Steer chip above the input. A compact composer has no room for
+    /// Auto-approve among its controls, so the switch moves up here.
     let composerTopRow = NSStackView()
     let transcriptScroll = NSScrollView()
     private let transcriptArea = NSView()
@@ -53,7 +55,6 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     private var displayedTarget: AgentChatDroneTarget?
     private let attachmentStrip = AgentChatAttachmentStrip()
     private let composerStatus = NSTextField(wrappingLabelWithString: "")
-    private let modelLabel = NSTextField(labelWithString: "")
     private let composerSpinner = NSProgressIndicator()
     private let composer = AgentChatComposerTextView()
     private let composerScroll = NSScrollView()
@@ -82,6 +83,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     private var displayedAgent: ChatAgent?
     private var conversationMenuInfo: String??
     private var compactComposer: Bool?
+    private var wasNarrow = false
+    private var transcriptInsets: [NSLayoutConstraint] = []
     private var composerControls: NSStackView?
 
     init(pane: Pane, rootPath: String?) {
@@ -137,7 +140,6 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         editor.alignment = .leading
         editor.spacing = 8
         composerChip.isHidden = true
-        composerChip.onRemove = { [weak self] in self?.session.clearQueuedPrompt() }
         attachmentStrip.isHidden = true
         attachmentStrip.onRemove = { [weak self] id in self?.session.removeAttachment(id: id) }
         for child in [composerTopRow, attachmentStrip, composerScroll] as [NSView] {
@@ -153,7 +155,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         approvalCard.isHidden = true
         composerStatus.font = PilotTypography.font(size: 11)
         composerStatus.isHidden = true
-        let lower = NSStackView(views: [failureStack, approvalCard, composerStatus, composerCard])
+        configureQuestions()
+        let lower = NSStackView(views: [failureStack, approvalCard, composerStatus, questions.dock, composerCard])
         lower.orientation = .vertical
         lower.alignment = .leading
         lower.spacing = 8
@@ -161,17 +164,15 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             child.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(child)
         }
-        for child in [failureStack, approvalCard, composerStatus, composerCard] as [NSView] {
+        for child in [failureStack, approvalCard, composerStatus, questions.dock, composerCard] as [NSView] {
             child.widthAnchor.constraint(equalTo: lower.widthAnchor).isActive = true
         }
-        let inputHeight = composerScroll.heightAnchor.constraint(equalToConstant: 44)
+        let inputHeight = composerScroll.heightAnchor.constraint(equalToConstant: 30)
         composerHeight = inputHeight
         let cardHeight = approvalCard.heightAnchor.constraint(equalToConstant: 0)
         approvalHeight = cardHeight
         NSLayoutConstraint.activate([
-            // Rows draw their content `AgentChatTimelineLayout.rowInset` in
-            // from the table's edges, so the transcript overhangs the composer
-            // by that much and row content lines up with the composer card.
+            // The Inspector covers this area, so it reaches past the composer.
             transcriptArea.leadingAnchor.constraint(equalTo: lower.leadingAnchor, constant: -AgentChatTimelineLayout.rowInset),
             transcriptArea.trailingAnchor.constraint(equalTo: lower.trailingAnchor, constant: AgentChatTimelineLayout.rowInset),
             transcriptArea.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
@@ -181,24 +182,22 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             lower.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
             editor.leadingAnchor.constraint(equalTo: composerCard.leadingAnchor, constant: 12),
             editor.trailingAnchor.constraint(equalTo: composerCard.trailingAnchor, constant: -12),
-            editor.topAnchor.constraint(equalTo: composerCard.topAnchor, constant: 12), inputHeight, cardHeight,
-            controls.topAnchor.constraint(equalTo: editor.bottomAnchor, constant: 8),
+            editor.topAnchor.constraint(equalTo: composerCard.topAnchor, constant: 8), inputHeight, cardHeight,
+            controls.topAnchor.constraint(equalTo: editor.bottomAnchor, constant: 5),
             controls.leadingAnchor.constraint(equalTo: composerCard.leadingAnchor, constant: 12),
             controls.trailingAnchor.constraint(equalTo: composerCard.trailingAnchor, constant: -12),
-            controls.bottomAnchor.constraint(equalTo: composerCard.bottomAnchor, constant: -12),
+            controls.bottomAnchor.constraint(equalTo: composerCard.bottomAnchor, constant: -8),
         ])
         configureInspector()
         NotificationCenter.default.addObserver(self, selector: #selector(zoomChanged), name: .cockpitUIZoomDidChange, object: nil)
         render()
     }
 
-    /// The row above the input: the Steer / Queue chip on the left and the
-    /// Auto-approve switch on the right. Hidden when neither shows.
     private func makeComposerTopRow() -> NSStackView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        composerTopRow.setViews([composerChip, spacer, autoApproveControl], in: .leading)
+        composerTopRow.setViews([composerChip, spacer], in: .leading)
         composerTopRow.orientation = .horizontal
         composerTopRow.alignment = .centerY
         composerTopRow.distribution = .fill
@@ -222,24 +221,23 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         modelPicker.onClose = { [weak self] responder in self?.modelPickerDidClose(responderAtOpen: responder) }
         modelPicker.onChange = { [weak self] in self?.renderAndObserve() }
         refreshConversationMenu()
-        modelLabel.font = PilotTypography.font(size: 11)
-        modelLabel.lineBreakMode = .byTruncatingTail
-        modelLabel.textColor = AgentChatPalette.color(.textMuted)
-        modelLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // A long model name gives way before the buttons around it.
+        modelPicker.trigger.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        composerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         composerSpinner.style = .spinning
         composerSpinner.controlSize = .small
         composerSpinner.isDisplayedWhenStopped = false
         stopButton.target = self
         stopButton.action = #selector(stopClicked)
         stopButton.isHidden = true
-        let controls = NSStackView(views: [attachmentButton, modelLabel, composerSpacer, composerSpinner, conversationMenuButton,
+        let controls = NSStackView(views: [attachmentButton, autoApproveControl, composerSpacer, composerSpinner, conversationMenuButton,
                                            modelPicker.trigger, stopButton, sendButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 8
         composerControls = controls
-        for (control, size) in [(attachmentButton, NSSize(width: 28, height: 32)), (conversationMenuButton, NSSize(width: 18, height: 28)),
-                                (stopButton, NSSize(width: 28, height: 28)), (sendButton, NSSize(width: 32, height: 32))] as [(NSView, NSSize)] {
+        for (control, size) in [(attachmentButton, NSSize(width: 24, height: 28)), (conversationMenuButton, NSSize(width: 18, height: 28)),
+                                (stopButton, NSSize(width: 28, height: 28)), (sendButton, NSSize(width: 28, height: 28))] as [(NSView, NSSize)] {
             control.widthAnchor.constraint(equalToConstant: size.width).isActive = true
             control.heightAnchor.constraint(equalToConstant: size.height).isActive = true
         }
@@ -272,9 +270,11 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
                                                name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
         transcriptScroll.translatesAutoresizingMaskIntoConstraints = false
         transcriptArea.addSubview(transcriptScroll)
+        let leading = transcriptScroll.leadingAnchor.constraint(equalTo: transcriptArea.leadingAnchor)
+        let trailing = transcriptArea.trailingAnchor.constraint(equalTo: transcriptScroll.trailingAnchor)
+        transcriptInsets = [leading, trailing]
         NSLayoutConstraint.activate([
-            transcriptScroll.leadingAnchor.constraint(equalTo: transcriptArea.leadingAnchor),
-            transcriptScroll.trailingAnchor.constraint(equalTo: transcriptArea.trailingAnchor),
+            leading, trailing,
             transcriptScroll.topAnchor.constraint(equalTo: transcriptArea.topAnchor),
             transcriptScroll.bottomAnchor.constraint(equalTo: transcriptArea.bottomAnchor),
         ])
@@ -295,6 +295,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         actions.askToRetry = { [weak self] key in self?.session.prefillAskToRetry(stepKey: key); self?.focusComposer() }
         actions.askToContinue = { [weak self] child in self?.session.prefillAskToContinue(childSessionID: child); self?.focusComposer() }
         actions.sendAgain = { [weak self] in self?.session.sendAgain() }
+        actions.removeQueued = { [weak self] in self?.session.clearQueuedPrompt() }
         return actions
     }
 
@@ -343,7 +344,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         composer.insertionPointColor = AgentChatPalette.color(.live)
         composer.isRichText = false
         composer.allowsUndo = true
-        composer.textContainerInset = NSSize(width: 4, height: 6)
+        composer.textContainerInset = NSSize(width: 0, height: 6)
         composer.drawsBackground = false
         composer.isVerticallyResizable = true
         composer.isHorizontallyResizable = false
@@ -365,6 +366,27 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         sendButton.target = self
         sendButton.action = #selector(sendClicked)
         sendButton.setAccessibilityIdentifier("agent-chat.send")
+    }
+
+    private func configureQuestions() {
+        questions.onSend = { [weak self] reply, set in
+            guard let self else { return false }
+            onSelect?()
+            let returnsFocus = questions.isDocked || questions.active?.hasFocus == true
+            guard session.sendAnswers(reply, for: set) else { return false }
+            // The next render hands the focus of the finished form to the composer.
+            if returnsFocus, let window = view.window {
+                window.makeFirstResponder(nil)
+                wantsComposerFocus = true
+            }
+            Task { [weak self] in
+                self?.renderAndObserve()
+                self?.timeline.scrollToEnd()
+            }
+            return true
+        }
+        questions.onWrite = { [weak self] in self?.focusComposer() }
+        questions.onPageChange = { [weak self] in self?.fitQuestionDock(returnToTop: true) }
     }
 
     private func attach(from pasteboard: NSPasteboard) -> Bool {
@@ -434,6 +456,13 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
 
     func focusPaneInput() {
         guard active, selected, !closed, isViewLoaded, let window = view.window else { return }
+        // Docked questions stand in for the composer. Focusing the transcript
+        // keeps a stray Return from answering them.
+        guard !questions.isDocked else {
+            wantsComposerFocus = false
+            if !focusTranscript() { window.makeFirstResponder(nil) }
+            return
+        }
         wantsComposerFocus = !composer.isEditable
         if wantsComposerFocus || !window.makeFirstResponder(composer) { window.makeFirstResponder(nil) }
     }
@@ -467,7 +496,13 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
 
     override func viewDidLayout() {
         super.viewDidLayout()
+        // The conversation lines up with the text in the composer. A narrow
+        // pane needs the width more, so it only clears the card's corners.
+        let inset: CGFloat = isNarrow ? AgentChatTimelineLayout.rowInset : AgentChatTimelineLayout.rowInset * 2
+        for constraint in transcriptInsets where constraint.constant != inset { constraint.constant = inset }
         updateComposerLayout()
+        if questions.active != nil, isNarrow != wasNarrow { scheduleRefresh() }
+        fitQuestionDock()
         if !approvalCard.isHidden, abs(approvalCard.bounds.width - approvalWidth) > 1 { renderApproval(force: true) }
         let width = table.bounds.width
         guard abs(width - lastWidth) > 1 else { return }
@@ -480,21 +515,27 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         // Keep the provider and send action usable in narrow split panes.
         let compact = composerCard.bounds.width < 240 * scale
         composerSpacer.isHidden = compact
-        autoApproveControl.update(compact: compact)
+        autoApproveControl.update(compact: !compact && composerCard.bounds.width < 420 * scale)
         composerSpinner.isHidden = compact || !showsComposerProgress
         if compactComposer != compact {
             compactComposer = compact
             composerControls?.spacing = compact ? 4 : 8
+            if compact {
+                composerTopRow.addArrangedSubview(autoApproveControl)
+            } else {
+                composerControls?.insertArrangedSubview(autoApproveControl, at: 1)
+            }
+            updateComposerTopRow()
             modelPicker.refresh(compact: compact)
         }
-        modelLabel.isHidden = modelLabel.stringValue.isEmpty || composerCard.bounds.width < 440 * scale
         guard composerScroll.contentSize.width > 0, let layout = composer.layoutManager,
               let container = composer.textContainer else { return }
         layout.ensureLayout(for: container)
         let textHeight = layout.usedRect(for: container).height + composer.textContainerInset.height * 2
         // Long drafts scroll once they occupy about a third of the pane.
-        let maximum = max(44 * scale, min(180 * scale, view.bounds.height * 0.3))
-        let height = min(maximum, max(44 * scale, ceil(textHeight)))
+        let minimum = 30 * scale
+        let maximum = max(minimum, min(180 * scale, view.bounds.height * 0.3))
+        let height = min(maximum, max(minimum, ceil(textHeight)))
         if let composerHeight, abs(composerHeight.constant - height) > 0.5 {
             composerHeight.constant = height
         }
@@ -532,8 +573,6 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         defer { if changingAgent { PilotMotion.reveal(view) } }
         refreshConversationMenu()
         modelPicker.refresh()
-        modelLabel.stringValue = session.modelName == nil ? "" : session.agent.displayName
-        modelLabel.toolTip = session.modelName
         attachmentStrip.update(session.attachments)
         attachmentStrip.isHidden = session.attachments.isEmpty
         let starting = session.phase == .starting ? "Starting \(session.agent.displayName)…" : nil
@@ -551,7 +590,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         if showsComposerProgress { composerSpinner.startAnimation(nil) } else { composerSpinner.stopAnimation(nil) }
         composerSpinner.toolTip = restartStatus ?? "Working…"
         composer.isEditable = (session.phase == .ready || session.phase == .prompting) && !session.isPreparingPrompt
-        if composer.isEditable, wantsComposerFocus, let window = view.window {
+        renderQuestions()
+        if composer.isEditable, !questions.isDocked, wantsComposerFocus, let window = view.window {
             wantsComposerFocus = false
             // A startup focus request may finish after the user focuses a
             // toolbar field. Only reclaim the neutral responder we left.
@@ -570,6 +610,39 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         renderPhase()
         renderApproval(force: false)
         renderTimeline()
+    }
+
+    private var isNarrow: Bool {
+        view.bounds.width > 0 && view.bounds.width < AgentQuestionPresenter.minimumInlineWidth * CGFloat(PilotUIZoomController.shared.factor)
+    }
+
+    /// Swaps the composer for the docked questions, or back.
+    private func renderQuestions() {
+        wasNarrow = isNarrow
+        let wasDocked = questions.isDocked
+        let follow = timeline.followsOutput
+        // A draft, an attachment or an open model menu belongs to the composer.
+        questions.update(session: session, isNarrow: isNarrow,
+                         isComposing: !session.draft.isEmpty || !session.attachments.isEmpty || session.isImportingAttachments
+                             || composer.hasMarkedText() || modelPicker.isShown)
+        composerCard.isHidden = questions.isDocked
+        if questions.isDocked, let window = view.window, let responder = window.firstResponder as? NSView,
+           responder.isDescendant(of: composerCard), !focusTranscript() { window.makeFirstResponder(nil) }
+        guard wasDocked != questions.isDocked else { return }
+        fitQuestionDock(returnToTop: true)
+        // The transcript's viewport changed height under a reader at its end.
+        if follow { DispatchQueue.main.async { [weak self] in self?.settleTranscriptEnd() } }
+    }
+
+    private func settleTranscriptEnd() {
+        guard !closed, questions.isDocked || questions.active == nil else { return }
+        view.layoutSubtreeIfNeeded()
+        timeline.scrollToEnd()
+    }
+
+    /// At most two thirds of the pane, so some of the conversation stays.
+    private func fitQuestionDock(returnToTop: Bool = false) {
+        questions.dock.fit(maximum: view.bounds.height * 0.66, returnToTop: returnToTop)
     }
 
     /// Keep progress out of the conversation. As soon as replay supplies
@@ -602,6 +675,10 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         return session.remoteActivity
     }
 
+    private func updateComposerTopRow() {
+        composerTopRow.isHidden = composerChip.isHidden && (compactComposer != true || autoApproveControl.isHidden)
+    }
+
     /// Stop, Steer / Queue, the composer chip, placeholders, and attachments.
     private func updateRunControls() {
         let turnRunning = session.isTurnRunning
@@ -611,21 +688,15 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         let mode: AgentChatSendButton.Mode = !turnRunning ? .send : session.canSteer ? .steer : .queue
         let enabled = turnRunning ? hasDraft && session.pendingSteer == nil : session.canSend
         sendButton.update(mode: mode, enabled: enabled)
-        composer.placeholder = !turnRunning ? "Ask anything"
+        composer.placeholder = questions.active != nil ? "Or answer in your own words" : !turnRunning ? "Ask anything"
             : session.canSteer ? "Steer the current run…" : "Queue a message for after this turn…"
-        if let queued = session.queuedPrompt {
-            composerChip.update(text: "Queued for next turn", detail: redactInline(String(queued.prefix(512))), removable: true)
-            composerChip.isHidden = false
-        } else if turnRunning, session.canSteer {
-            composerChip.update(text: "Steering current run", detail: session.pendingSteer.map { redactInline(String($0.prefix(512))) },
-                                removable: false)
-            composerChip.isHidden = false
-        } else {
-            composerChip.isHidden = true
+        composerChip.isHidden = !(turnRunning && session.canSteer)
+        if !composerChip.isHidden {
+            composerChip.update(text: "Steering current run", detail: session.pendingSteer.map { redactInline(String($0.prefix(512))) })
         }
         autoApproveControl.isHidden = !session.canAutoApprove
         autoApproveControl.update(on: session.isAutoApproveEnabled || session.isConfirmingAutoApprove)
-        composerTopRow.isHidden = composerChip.isHidden && autoApproveControl.isHidden
+        updateComposerTopRow()
         let steering = turnRunning && session.canSteer
         attachmentButton.isEnabled = !session.isImportingAttachments && !session.isPreparingPrompt && !steering
         attachmentButton.toolTip = steering ? "Attachments can't be sent while steering a running turn" : "Attach photos or videos"
@@ -644,6 +715,10 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         }
         var rows = project()
         if timeline.acknowledgeSettles(in: rows) { rows = project() }
+        rows = questions.place(in: rows)
+        composerCard.isHidden = questions.isDocked
+        timeline.questionForms = questions.forms
+        timeline.remeasureQuestions()
         timeline.streamingKey = session.isTurnRunning ? AgentChatTimelineTable.streamingProseKey(in: rows) : nil
         timeline.sendAgainNoticeKey = session.canSendAgain ? session.sendAgainNoticeKey : nil
         // A steer shows as a pending bubble until the agent answers, then as
@@ -655,7 +730,16 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             rows.append(.user(item))
             captions[item.key] = "Sending to running turn…"
         }
+        // A queued prompt waits at the end of the conversation.
+        var queuedKey: String?
+        if let queued = session.queuedPrompt {
+            let item = AgentChatItem(id: Self.queuedPromptID, content: .user(queued), revision: queued.hashValue)
+            rows.append(.user(item))
+            captions[item.key] = "Queued for after this turn"
+            queuedKey = item.key
+        }
         timeline.userCaptions = captions
+        timeline.queuedKey = queuedKey
         var groupWasShown = false
         if case .group(let id)? = inspector.subject { groupWasShown = timeline.rows.contains { $0.id == id } }
         timeline.applyRows(rows, now: now)
@@ -671,6 +755,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     }
 
     static let pendingSteerID = "pending-steer"
+    static let queuedPromptID = "queued-prompt"
 
     private func renderPhase() {
         guard previousPhase != session.phase else { return }
@@ -727,17 +812,19 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         // (`force`) swaps in place, and leaving stays instant (keyboard answers).
         let arriving = approvalCard.isHidden
         let model = AgentChatPaneContent.approval(for: request, session: session)
+        let context = ApprovalCardView.Context(place: session.workingDirectory.map { ($0 as NSString).lastPathComponent },
+                                               isRootAgent: request.sessionID == session.rootSessionID)
         approvalCard.configure(
             approval: model.approval, verb: model.verb, moreCount: max(0, queued - 1),
             onChoose: { [weak self] option in self?.session.answerPermission(request, optionID: option) },
             onCancelRequest: { [weak self] in self?.session.dismissPermission(request) },
-            unredactedInput: model.unredactedInput, maskedInput: model.maskedInput
+            unredactedInput: model.unredactedInput, maskedInput: model.maskedInput, context: context
         )
         let width = max(1, approvalCard.superview?.bounds.width ?? view.bounds.width - 24)
         approvalWidth = width
         approvalHeight?.constant = ApprovalCardView.height(approval: model.approval, verb: model.verb, width: width,
                                                            moreCount: max(0, queued - 1), unredactedInput: model.unredactedInput,
-                                                           maskedInput: model.maskedInput)
+                                                           maskedInput: model.maskedInput, context: context)
         approvalCard.isHidden = false
         if arriving { PilotMotion.reveal(approvalCard) }
     }
@@ -789,6 +876,10 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     @discardableResult
     func focusComposer() -> Bool {
         guard let window = view.window, composer.isEditable else { return false }
+        if questions.isDocked {
+            questions.preferComposer()
+            renderAndObserve()
+        }
         return window.makeFirstResponder(composer)
     }
 
@@ -890,8 +981,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     @objc private func zoomChanged() {
         composer.font = PilotTypography.font(size: 14)
         emptyPrompt.font = PilotTypography.font(size: 17, weight: .medium)
-        modelLabel.font = PilotTypography.font(size: 11)
         autoApproveControl.updateFont()
+        questions.zoomChanged()
         modelPicker.zoomChanged()
         previousPhase = nil
         renderPhase()
@@ -899,6 +990,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         renderApproval(force: true)
         timeline.reloadAll()
         updateComposerLayout()
+        fitQuestionDock()
     }
 
     func closePane() {

@@ -54,7 +54,7 @@ struct AgentChatTimelineTableTests {
         #expect(timeline.lastReconfiguredRows == [1])
         #expect(timeline.tableView.view(atColumn: 0, row: 1, makeIfNecessary: false) === card)
         #expect(card.stepViews.mapValues(ObjectIdentifier.init) == before, "Step views are reused by member key")
-        #expect(card.group?.summary == "Explored made")
+        #expect(card.group?.summary == "Exploring made")
     }
 
     @Test("A 1200-row conversation applies within budget, creates only visible cells, and diffs appends and trims")

@@ -3,14 +3,17 @@ import QuartzCore
 import Synchronization
 
 /// Resolved Agent Chat colorway derived from the user's Ghostty shell palette.
-/// Every text token is contrast-checked against every surface it is drawn on
-/// so any shell theme stays legible (≥ 4.5:1) in both light and dark modes.
+/// Surfaces are fixed neutrals. Every text token is contrast-checked against
+/// every surface it is drawn on so any shell theme stays legible (≥ 4.5:1) in
+/// both light and dark modes.
 struct AgentChatColorway: Equatable, Sendable {
     var thread: AgentChatPalette.Token
     var card: AgentChatPalette.Token
     var cardBorder: AgentChatPalette.Token
     var hover: AgentChatPalette.Token
     var userBubble: AgentChatPalette.Token
+    var field: AgentChatPalette.Token
+    var control: AgentChatPalette.Token
     var textPrimary: AgentChatPalette.Token
     var textMuted: AgentChatPalette.Token
     var codeText: AgentChatPalette.Token
@@ -29,26 +32,17 @@ struct AgentChatColorway: Equatable, Sendable {
         let lightThread: UInt32 = 0xFFFFFF
 
         let accent = preferredAccent(from: shell)
-        let shellDarkTemp = AgentChatPalette.relativeLuminance(shell.background) < 0.18
-            ? shell.background
-            : (AgentChatPalette.relativeLuminance(shell.ansiColor(0)) < 0.18 ? shell.ansiColor(0) : 0x1C1F26)
 
-        // Borderless tonal surfaces gently harmonized with the shell's temperature.
-        let darkCard = applyTint(to: 0x17181B, from: shellDarkTemp, strength: 0.45)
-        let lightCard = applyTint(to: 0xF3F4F6, from: accent, strength: 0.12)
+        // Surfaces are neutral, so a theme never tints a card, prompt, or
+        // control. Only text and status colors follow the shell.
+        let darkCard: UInt32 = 0x2B2B2B, lightCard: UInt32 = 0xFFFFFF
+        let darkHover: UInt32 = 0x343434, lightHover: UInt32 = 0xF0F0F0
+        let darkBubble: UInt32 = 0x383838, lightBubble: UInt32 = 0xE8E8E8
+        let darkField: UInt32 = 0x1F1F1F, lightField: UInt32 = 0xFFFFFF
+        let darkCardBorder: UInt32 = 0x3D3D3D, lightCardBorder: UInt32 = 0xDCDCDC
 
-        let darkHover = mix(darkCard, 0xFFFFFF, fraction: 0.075)
-        let lightHover = mix(lightCard, 0x000000, fraction: 0.055)
-
-        let rawDarkBubble = mix(darkCard, softenRawPrimary(accent, toward: 0xECEFF4), fraction: 0.24)
-        let darkBubble = clampDarkSurface(rawDarkBubble, maxLuminance: 0.042)
-        let lightBubble = mix(lightThread, accent, fraction: 0.13)
-
-        let darkCardBorder = ensureContrast(mix(darkCard, 0xFFFFFF, fraction: 0.14), on: [darkThread], toward: 0xFFFFFF, minimum: 1.6)
-        let lightCardBorder = ensureContrast(mix(lightCard, 0x000000, fraction: 0.12), on: [lightThread], toward: 0x000000, minimum: 1.4)
-
-        let allDarkSurfaces = [darkThread, darkCard, darkHover, darkBubble]
-        let allLightSurfaces = [lightThread, lightCard, lightHover, lightBubble]
+        let allDarkSurfaces = [darkThread, darkCard, darkHover, darkBubble, darkField]
+        let allLightSurfaces = [lightThread, lightCard, lightHover, lightBubble, lightField]
 
         // Primary text: adopt the user's shell foreground when it fits the appearance.
         let darkPrimarySeed: UInt32
@@ -145,6 +139,8 @@ struct AgentChatColorway: Equatable, Sendable {
             cardBorder: .init(light: lightCardBorder, dark: darkCardBorder),
             hover: .init(light: lightHover, dark: darkHover),
             userBubble: .init(light: lightBubble, dark: darkBubble),
+            field: .init(light: lightField, dark: darkField),
+            control: .init(light: 0xD9D9D9, dark: 0x484848),
             textPrimary: .init(light: lightPrimary, dark: darkPrimary),
             textMuted: .init(light: lightMuted, dark: darkMuted),
             codeText: .init(light: lightCode, dark: darkCode),
@@ -199,20 +195,6 @@ struct AgentChatColorway: Equatable, Sendable {
         let dg = (s.g - mean) * strength
         let db = (s.b - mean) * strength
         return pack(r: b.r + dr, g: b.g + dg, b: b.b + db)
-    }
-
-    private static func clampDarkSurface(_ hex: UInt32, maxLuminance: Double) -> UInt32 {
-        guard AgentChatPalette.relativeLuminance(hex) > maxLuminance else { return hex }
-        var low = 0.0, high = 1.0
-        for _ in 0..<14 {
-            let mid = (low + high) / 2
-            if AgentChatPalette.relativeLuminance(mix(hex, 0x0E0E0E, fraction: mid)) <= maxLuminance {
-                high = mid
-            } else {
-                low = mid
-            }
-        }
-        return mix(hex, 0x0E0E0E, fraction: high)
     }
 
     /// Softens uncalibrated xterm primary channels (e.g. #FF0000 / #00FF00 / #0000FF)
@@ -344,6 +326,9 @@ enum AgentChatPalette {
         for (surfaceName, surface) in [("thread", Token.thread), ("card", .card), ("hover", .hover)] {
             for (textName, text) in texts { pairs.append(("\(textName) on \(surfaceName)", text, surface)) }
         }
+        pairs.append(("textPrimary on field", .textPrimary, .field))
+        pairs.append(("textMuted on field", .textMuted, .field))
+        pairs.append(("textPrimary on control", .textPrimary, .control))
         pairs.append(("textPrimary on userBubble", .textPrimary, .userBubble))
         pairs.append(("textMuted on userBubble", .textMuted, .userBubble))
         pairs.append(("codeText on userBubble", .codeText, .userBubble))
@@ -354,6 +339,7 @@ enum AgentChatPalette {
 extension AgentChatPalette.Token {
     static var thread: Self { AgentChatPalette.colorway.thread }
     static var card: Self { AgentChatPalette.colorway.card }
+    /// The hairline around and between the rows of a card.
     static var cardBorder: Self { AgentChatPalette.colorway.cardBorder }
     static var textPrimary: Self { AgentChatPalette.colorway.textPrimary }
     static var textMuted: Self { AgentChatPalette.colorway.textMuted }
@@ -363,8 +349,11 @@ extension AgentChatPalette.Token {
     static var success: Self { AgentChatPalette.colorway.success }
     /// Hovered step rows and chips (text tokens keep ≥ 4.5:1 on it).
     static var hover: Self { AgentChatPalette.colorway.hover }
-    /// User bubbles: tinted from the user's Ghostty shell colorway, never LegibleAccent.
     static var userBubble: Self { AgentChatPalette.colorway.userBubble }
+    /// Text fields and code wells set into a card.
+    static var field: Self { AgentChatPalette.colorway.field }
+    /// Raised pieces on a prompt or the composer: attachment chips, idle Send.
+    static var control: Self { AgentChatPalette.colorway.control }
 }
 
 /// Motion policy: 0.15–0.2 s ease-out, nothing under Reduce Motion.
@@ -512,6 +501,8 @@ struct AgentChatRowActions {
     /// Child session ID.
     var askToContinue: (String) -> Void = { _ in }
     var sendAgain: () -> Void = {}
+    /// Takes back the prompt waiting for the running turn to end.
+    var removeQueued: () -> Void = {}
 }
 
 /// Status dot with a distinct shape per state: queued gray dashed ring,
@@ -667,6 +658,10 @@ final class AgentStatusDotView: NSView {
 /// static `height` function measures exactly what the view draws.
 @MainActor
 enum AgentChatText {
+    /// A label draws its text this far inside its frame. Frames start that
+    /// much earlier where text has to line up with a card or a separator.
+    static let fieldInset: CGFloat = 2
+
     static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, monospaced: Bool = false) -> NSFont {
         PilotTypography.font(size: size, weight: weight, monospaced: monospaced)
     }
@@ -739,6 +734,12 @@ final class AgentChatSurfaceView: NSView {
     var fill: AgentChatPalette.Token? { didSet { needsDisplay = true } }
     var border: AgentChatPalette.Token? { didSet { needsDisplay = true } }
     var cornerRadius: CGFloat = 8 { didSet { needsDisplay = true } }
+    /// Drawn instead of `fill`, for a surface on top of glass.
+    var overlay: NSColor? { didSet { needsDisplay = true } }
+    /// Strokes the accent color around a focused field.
+    var isFocused = false { didSet { if oldValue != isFocused { needsDisplay = true } } }
+    /// Hairlines between rows, in this view's coordinates.
+    var separators: [NSRect] = [] { didSet { if oldValue != separators { needsDisplay = true } } }
 
     init(fill: AgentChatPalette.Token?, border: AgentChatPalette.Token? = nil, cornerRadius: CGFloat = 8) {
         self.fill = fill
@@ -756,15 +757,22 @@ final class AgentChatSurfaceView: NSView {
         let rect = border == nil ? bounds : bounds.insetBy(dx: 0.5, dy: 0.5)
         guard rect.width > 0, rect.height > 0 else { return }
         let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
-        if let fill {
-            AgentChatPalette.color(fill).setFill()
+        if let color = overlay ?? fill.map(AgentChatPalette.color) {
+            color.setFill()
             path.fill()
         }
-        if let border {
+        if isFocused {
+            NSColor.controlAccentColor.setStroke()
+            path.lineWidth = 2
+            path.stroke()
+        } else if let border {
             AgentChatPalette.color(border).setStroke()
             path.lineWidth = 1
             path.stroke()
         }
+        guard !separators.isEmpty else { return }
+        AgentChatPalette.color(.cardBorder).setFill()
+        for line in separators { line.fill() }
     }
 }
 
@@ -778,11 +786,20 @@ final class AgentChatClosureButton: NSButton {
         super.init(frame: .zero)
         self.title = title
         bezelStyle = .rounded
+        borderShape = .capsule
         target = self
         action = #selector(press)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    /// Marks the one primary action of a card.
+    var isPrimary = false {
+        didSet {
+            guard oldValue != isPrimary else { return }
+            bezelColor = isPrimary ? .controlAccentColor : nil
+        }
+    }
 
     static func link(_ title: String, size: CGFloat = 12, color: AgentChatPalette.Token = .live,
                      onPress: @escaping () -> Void = {}) -> AgentChatClosureButton {
@@ -792,10 +809,10 @@ final class AgentChatClosureButton: NSButton {
         return button
     }
 
-    func setLinkStyle(_ title: String, size: CGFloat = 12, color: AgentChatPalette.Token = .live) {
+    func setLinkStyle(_ title: String, size: CGFloat = 12, weight: NSFont.Weight = .medium, color: AgentChatPalette.Token = .live) {
         self.title = title
         attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: AgentChatText.font(size, .medium),
+            .font: AgentChatText.font(size, weight),
             .foregroundColor: AgentChatPalette.color(color),
         ])
         setAccessibilityLabel(title)
