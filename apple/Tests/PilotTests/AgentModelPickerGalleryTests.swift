@@ -343,6 +343,135 @@ struct AgentModelPickerGalleryTests {
         #expect(!picker.rowViews.contains { $0 === row })
     }
 
+    // MARK: - Reordering favorites
+
+    @Test("Dragging a favorite makes room for it, and dropping it sends its new position instead of selecting it")
+    func dragFavorite() async throws {
+        let (picker, recorder) = Picker.make(PickerFixtures.favorites(), dark: true, inWindow: true)
+        let rows = picker.rowViews
+        let tops = rows.map(\.frame.minY)
+        let height = picker.metrics.row
+        rows[0].mouseDown(with: Picker.mouse(.leftMouseDown, on: rows[0]))
+        rows[0].mouseDragged(with: Picker.mouse(.leftMouseDragged, on: rows[0], down: 3))
+        #expect(picker.rowDrag == nil && picker.dragSurface.isHidden, "A shaky click is not a drag")
+        let press = NSPoint(x: rows[0].frame.midX, y: rows[0].frame.midY)
+        func drag(down distance: CGFloat) {
+            rows[0].mouseDragged(with: Picker.mouse(.leftMouseDragged, at: NSPoint(x: press.x, y: press.y + distance), in: rows[0].superview!))
+        }
+        drag(down: height * 0.4)
+        #expect(rows[0].isDragging && !picker.dragSurface.isHidden && picker.rowDrag?.slot == 0)
+        #expect(abs(rows[0].frame.minY - tops[0] - height * 0.4) < 0.01, "The row follows the pointer")
+        drag(down: height * 1.6)
+        #expect(picker.rowDrag?.slot == 2)
+        #expect(rows[1].frame.minY == tops[0] && rows[2].frame.minY == tops[1] && rows[3].frame.minY == tops[3])
+        picker.layoutContent()
+        #expect(rows[1].frame.minY == tops[0] && picker.dragSurface.frame.minY == rows[0].frame.minY, "Layout keeps the drag")
+        drag(down: height * 40)
+        #expect(rows[0].frame.minY == tops[3], "The row stays in the list")
+        drag(down: height * 1.6)
+        rows[0].mouseUp(with: Picker.mouse(.leftMouseUp, on: rows[0]))
+        #expect(recorder.actions == [.moveFavorite(agent: .codex, modelID: "gpt-6.1-sol", to: 2)])
+        #expect(picker.rowDrag == nil && picker.dragSurface.isHidden && !rows[0].isDragging)
+        #expect(rows.map(\.frame.minY) == tops, "The state decides the order")
+
+        var state = PickerFixtures.favorites()
+        state.rows.insert(state.rows.remove(at: 0), at: 2)
+        picker.update(state)
+        #expect(picker.rowViews.map(\.row.name) == ["Opus 5.5", "Grok 4.7", "6.1 Sol", "K3"])
+        #expect(picker.rowViews[2] === rows[0], "A moved row keeps its view")
+        #expect(picker.rowViews.map(\.frame.minY) == tops)
+        rows[0].press()
+        #expect(recorder.actions.last == .selectModel(agent: .codex, modelID: "gpt-6.1-sol"))
+    }
+
+    @Test("Effort cells travel with a dragged favorite and stay with it after the drop")
+    func dragFavoriteWithEffort() async throws {
+        for dark in [false, true] {
+            var state = PickerFixtures.favorites()
+            state.reasoningTitle = ""
+            state.reasoning = PickerFixtures.codex().reasoning
+            let (picker, _) = Picker.make(state, dark: dark, inWindow: true)
+            let window = try #require(picker.view.window)
+            let row = picker.rowViews[0]
+            let cells = picker.effortCells[0]
+            row.mouseDown(with: Picker.mouse(.leftMouseDown, on: row))
+            row.mouseDragged(with: Picker.mouse(.leftMouseDragged, on: row, down: picker.metrics.row * 1.3))
+            #expect(!cells.isEmpty && cells.allSatisfy { $0.frame.minY == row.frame.minY })
+            #expect(picker.effortCells[1][0].frame.minY == picker.rowViews[1].frame.minY)
+            #expect(([row] + cells).allSatisfy { ($0.layer?.zPosition ?? 0) > (picker.dragSurface.layer?.zPosition ?? 0) })
+            if let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] {
+                let output = URL(fileURLWithPath: destination).appendingPathComponent("agent-model-picker")
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                try await SnapshotCapture.png(window).write(to: output.appendingPathComponent("favorites-drag-\(dark ? "dark" : "light").png"))
+            }
+            state.rows.swapAt(0, 1)
+            picker.update(state)
+            #expect(picker.rowDrag == nil && picker.dragSurface.isHidden, "A new order ends the drag")
+            #expect(zip(picker.effortCells[1], cells).allSatisfy { $0 === $1 })
+            #expect(cells.allSatisfy { $0.frame.minY == row.frame.minY && $0.layer?.zPosition == 0 })
+        }
+    }
+
+    @Test("Esc returns a dragged favorite to its place and leaves the picker open")
+    func cancelFavoriteDrag() throws {
+        let (picker, recorder) = Picker.make(PickerFixtures.favorites(), dark: true, inWindow: true)
+        let row = picker.rowViews[3]
+        let tops = picker.rowViews.map(\.frame.minY)
+        row.mouseDown(with: Picker.mouse(.leftMouseDown, on: row))
+        row.mouseDragged(with: Picker.mouse(.leftMouseDragged, on: row, down: -picker.metrics.row * 2))
+        #expect(picker.rowDrag?.slot == 1)
+        picker.dismiss()
+        #expect(picker.rowDrag == nil && picker.rowViews.map(\.frame.minY) == tops)
+        row.mouseUp(with: Picker.mouse(.leftMouseUp, on: row))
+        #expect(recorder.actions.isEmpty, "Releasing after Esc neither moves nor selects")
+        picker.dismiss()
+        #expect(recorder.actions == [.dismiss])
+    }
+
+    @Test("Only the unfiltered Favorites list reorders, including rows that cannot be selected")
+    func reorderableRows() throws {
+        var state = PickerFixtures.favorites()
+        state.rows[1].isEnabled = false
+        let (picker, recorder) = Picker.make(state, dark: true, inWindow: true)
+        #expect(picker.rowViews[1].accessibilityCustomActions()?.map(\.name) == ["Remove from Favorites", "Move Up", "Move Down"])
+        #expect(picker.moveRow(at: 1, by: 1) && !picker.moveRow(at: 0, by: -1) && !picker.moveRow(at: 3, by: 1))
+        #expect(recorder.actions == [.moveFavorite(agent: .claude, modelID: "opus", to: 2)])
+        Picker.type("o", into: picker)
+        #expect(picker.visibleRows.count > 1 && !picker.moveRow(at: 1, by: -1))
+        #expect(picker.rowViews.allSatisfy { !$0.isReorderable })
+        picker.update(PickerFixtures.codex())
+        Picker.type("", into: picker)
+        #expect(!picker.moveRow(at: 1, by: 1))
+        #expect(picker.rowViews[1].accessibilityCustomActions()?.map(\.name) == ["Add to Favorites"])
+        let row = picker.rowViews[1]
+        row.mouseDown(with: Picker.mouse(.leftMouseDown, on: row))
+        row.mouseDragged(with: Picker.mouse(.leftMouseDragged, on: row, down: 60))
+        #expect(!row.isDragging && picker.rowDrag == nil)
+    }
+
+    @Test("A reorder keeps Show more, scroll and highlight; a favorite never drops below a borrowed last slot")
+    func reorderLongFavorites() throws {
+        var state = PickerFixtures.favorites(rows: PickerFixtures.rows(.codex, (0..<20).map { ("m\($0)", "Model \($0)", nil) }, current: "m15"))
+        state.reasoningTitle = ""
+        state.reasoning = PickerFixtures.codex().reasoning
+        let (picker, recorder) = Picker.make(state, dark: true, inWindow: true)
+        let last = picker.visibleRows.count - 1
+        #expect(last < 19 && picker.visibleRows[last].modelID == "m15")
+        #expect(!picker.moveRow(at: last - 1, by: 1), "It would be hidden under Show more")
+        #expect(picker.moveRow(at: last, by: -1))
+        #expect(recorder.actions == [.moveFavorite(agent: .codex, modelID: "m15", to: last - 1)])
+
+        picker.showMoreButton.performClick(nil)
+        let scroll = try #require(picker.showMoreButton.enclosingScrollView)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 120))
+        picker.moveHighlight(by: 1)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 120))
+        state.rows.insert(state.rows.remove(at: 0), at: 9)
+        picker.update(state)
+        #expect(picker.isExpanded && picker.visibleRows.count == 20 && picker.visibleRows[9].modelID == "m0")
+        #expect(picker.highlightedIndex == 9 && scroll.contentView.bounds.minY == 120)
+    }
+
     @Test("A disabled row ignores clicks and explains why")
     func disabledRow() throws {
         var state = PickerFixtures.codex()
@@ -454,6 +583,16 @@ private enum Picker {
         let flags: NSEvent.ModifierFlags = (123...126).contains(code) ? [.numericPad, .function] : []
         return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
                                 characters: scalar, charactersIgnoringModifiers: scalar, isARepeat: false, keyCode: code)!
+    }
+
+    static func mouse(_ type: NSEvent.EventType, at point: NSPoint, in view: NSView) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                           windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+    }
+
+    /// The center of `row`, moved `down` points.
+    static func mouse(_ type: NSEvent.EventType, on row: AgentModelPickerRowView, down distance: CGFloat = 0) -> NSEvent {
+        mouse(type, at: NSPoint(x: row.bounds.midX, y: row.bounds.midY + distance), in: row)
     }
 
     /// The picker above the composer trigger, as in the reference.
