@@ -332,6 +332,18 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         return list.listeners
     }
 
+    var supportsDisplayResize: Bool { capabilities.contains(DroneProtocol.displayV1Capability) }
+
+    func resizeDisplay(_ resizeRequest: DroneDisplayResizeRequest) async throws -> DroneDisplayResizeResult {
+        guard supportsDisplayResize else { throw DroneProtocolError.negotiationFailed }
+        try resizeRequest.validate()
+        let response = try await request(kind: .displayResize, body: .displayResize(resizeRequest))
+        guard response.kind == .displayResizeResult, case .displayResizeResult(let result) = response.body else {
+            throw DroneProtocolError.malformedMessage
+        }
+        return result
+    }
+
     func currentDirectory(for reference: DroneTerminalSessionReference) async throws -> String? {
         try validate(reference)
         let response = try await request(

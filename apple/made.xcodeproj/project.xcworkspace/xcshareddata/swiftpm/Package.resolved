@@ -55,14 +55,6 @@
       }
     },
     {
-      "identity" : "royalvnc",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/royalapplications/royalvnc.git",
-      "state" : {
-        "revision" : "92d4427c73817d8f849bb289ff190aa4b40c44ea"
-      }
-    },
-    {
       "identity" : "sparkle",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/sparkle-project/Sparkle.git",

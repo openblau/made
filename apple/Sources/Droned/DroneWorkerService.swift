@@ -23,6 +23,7 @@ actor DroneWorkerService {
     let syncEngine: DroneWorkspaceSyncEngine
     private let harvestManager: DroneHarvestManager
     let benchmarkResponder = DroneBenchmarkResponder()
+    let displayController: DroneDisplayController
     let activeScrubbers = DroneActiveSecretScrubberRegistry()
     let agentJobOwners = DroneAgentJobOwnerRegistry()
     let recoveryCatalog: DroneAgentRecoveryCatalog?
@@ -102,8 +103,10 @@ actor DroneWorkerService {
         harnessRegistry suppliedHarnessRegistry: DroneAgentHarnessRegistry? = nil,
         agentTmux suppliedAgentTmux: (any DroneAgentTmuxControlling)? = nil,
         requireSyncBeforeCreate: Bool = false,
-        trustedControllerStore suppliedTrustedControllerStore: DroneTrustedControllerStore? = nil
+        trustedControllerStore suppliedTrustedControllerStore: DroneTrustedControllerStore? = nil,
+        displayController suppliedDisplayController: DroneDisplayController? = nil
     ) throws {
+        displayController = suppliedDisplayController ?? DroneDisplayController()
         uploads = DroneFileTransferEngine(journalDirectory: paths?.state.appendingPathComponent("upload-receipts", isDirectory: true))
         var resolvedIdentityStore: DroneIdentityStore?
         let resolvedPairingStore: DronePairingStore
@@ -647,6 +650,7 @@ actor DroneWorkerService {
         agentJobOwners.removeAll(); activeScrubbers.removeAll()
         outputPumps.cancelAll(); transport.stop()
         // Persist terminals.json BEFORE tearing down active jobs.
+        await displayController.restoreAll()
         await terminals.shutdown(); await agentSessionManager?.shutdownNativeSessions(); await pipes.closeAll(); await warmExec.closeAll()
         if !(await jobs.shutdown()) { storageHealthy = false; onAudit?("shutdown.incomplete") }
     }
@@ -689,9 +693,8 @@ private extension DroneWorkerService {
         stopWatchingPorts(controller: controllerID)
         await cancelRevokedOperations(operations)
         await revokeAgentSessions(for: controllerID)
-        await pipes.closeAll(controllerID: controllerID)
-        await warmExec.closeAll(controllerID: controllerID)
-        await uploads.retire(pairing: controllerID)
+        await pipes.closeAll(controllerID: controllerID); await warmExec.closeAll(controllerID: controllerID)
+        await uploads.retire(pairing: controllerID); _ = await displayController.releaseController(controllerID)
         removeRevokedJobRecords(controllerID)
         for connection in connections { await terminals.disconnect(pairingID: controllerID, connectionID: connection.rawValue) }
     }
@@ -772,19 +775,16 @@ private extension DroneWorkerService {
                 let retain = transport.shouldRetainAttachments(for: id)
                 outputPumps.cancel(connectionID: id)
                 detachAgentSessions(for: id, retainForResume: retain)
-                await pipes.disconnect(id.rawValue, retainForResume: retain)
-                await warmExec.disconnect(id.rawValue, retainForResume: retain)
+                if !retain { _ = await displayController.releaseController(pairingID) }
+                await pipes.disconnect(id.rawValue, retainForResume: retain); await warmExec.disconnect(id.rawValue, retainForResume: retain)
                 await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue, retainForResume: retain)
             }
         case .failed(let id, let failure):
             if let id {
-                cancelReplayTasks(on: id)
-                approvals.remove(id: id.rawValue)
+                cancelReplayTasks(on: id); approvals.remove(id: id.rawValue)
                 await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
-                stopWatchingPorts(connection: id)
-                controllerTransports.removeValue(forKey: id)
-                negotiatedCapabilities.removeValue(forKey: id)
-                eventStreams.removeValue(forKey: id)?.task.cancel()
+                stopWatchingPorts(connection: id); controllerTransports.removeValue(forKey: id)
+                negotiatedCapabilities.removeValue(forKey: id); eventStreams.removeValue(forKey: id)?.task.cancel()
             }
             if id == nil && [.disconnected, .invalidRole, .invalidBonjourInstance].contains(failure) { listenerReady = false }
             if failure == .storage { storageHealthy = false }
@@ -792,8 +792,8 @@ private extension DroneWorkerService {
                 let retain = transport.shouldRetainAttachments(for: id)
                 outputPumps.cancel(connectionID: id)
                 detachAgentSessions(for: id, retainForResume: retain)
-                await pipes.disconnect(id.rawValue, retainForResume: retain)
-                await warmExec.disconnect(id.rawValue, retainForResume: retain)
+                if !retain { _ = await displayController.releaseController(pairingID) }
+                await pipes.disconnect(id.rawValue, retainForResume: retain); await warmExec.disconnect(id.rawValue, retainForResume: retain)
                 await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue, retainForResume: retain)
             }
         }
@@ -817,6 +817,9 @@ private extension DroneWorkerService {
             }
             if envelope.kind == .benchmarkProbe {
                 try await send(try await benchmarkResponder.handleEnvelope(envelope), on: connectionID); return
+            }
+            if envelope.kind == .displayResize {
+                try await handleDisplayResize(envelope, connectionID: connectionID, pairingID: pairingID); return
             }
             if envelope.kind == .requestToolLease {
                 try await handleRequestToolLease(envelope, connectionID: connectionID, pairingID: pairingID); return

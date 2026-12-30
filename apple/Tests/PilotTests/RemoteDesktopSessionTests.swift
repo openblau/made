@@ -165,7 +165,7 @@ struct RemoteDesktopSessionManagerTests {
         #expect(RemoteDesktopSessionManager.idleSweepInterval == .seconds(10))
     }
 
-    @Test("High Performance preference configures RoyalVNCKit display-link pacing and encoding order")
+    @Test("High Performance and Dynamic mode preferences configure RoyalVNCKit connection settings")
     func highPerformanceWiresIntoConnectionSettings() {
         let standard = RemoteDesktopSession.makeConnectionSettings(
             host: "mini.local",
@@ -174,6 +174,7 @@ struct RemoteDesktopSessionManagerTests {
             isHighPerformanceEnabled: false
         )
         #expect(!standard.useDisplayLink)
+        #expect(standard.isScalingEnabled)
         #expect(standard.frameEncodings == .default)
         #expect(standard.colorDepth == .depth24Bit)
 
@@ -181,9 +182,11 @@ struct RemoteDesktopSessionManagerTests {
             host: "mini.local",
             port: 5900,
             isClipboardRedirectionEnabled: true,
-            isHighPerformanceEnabled: true
+            isHighPerformanceEnabled: true,
+            isDynamicModeEnabled: false
         )
         #expect(highPerformance.useDisplayLink)
+        #expect(!highPerformance.isScalingEnabled)
         #expect(highPerformance.frameEncodings.first == .zrle)
         #expect(highPerformance.colorDepth == .depth24Bit)
         #expect(highPerformance.isClipboardRedirectionEnabled)

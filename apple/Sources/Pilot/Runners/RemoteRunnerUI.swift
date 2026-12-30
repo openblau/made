@@ -209,9 +209,9 @@ final class RRSwitch: NSSwitch {
     let label: NSTextField
     let row: NSStackView
 
-    init(_ title: String) {
+    init(_ title: String, compact: Bool = false) {
         label = RRUI.label(title)
-        row = RRUI.stack(axis: .horizontal, spacing: 8)
+        row = RRUI.stack(axis: .horizontal, spacing: compact ? 6 : 8)
         super.init(frame: .zero)
         controlSize = .small
         setAccessibilityLabel(title)
@@ -219,9 +219,13 @@ final class RRSwitch: NSSwitch {
         label.maximumNumberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
         label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        let spacer = RRUI.spacer()
-        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        for view in [label, spacer, self] as [NSView] { row.addArrangedSubview(view) }
+        if compact {
+            for view in [label, self] as [NSView] { row.addArrangedSubview(view) }
+        } else {
+            let spacer = RRUI.spacer()
+            spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+            for view in [label, spacer, self] as [NSView] { row.addArrangedSubview(view) }
+        }
         label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(labelClicked)))
     }
 

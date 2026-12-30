@@ -42,13 +42,10 @@ packages:
   CodeEditLanguages:
     url: https://github.com/CodeEditApp/CodeEditLanguages.git
     exactVersion: "0.1.20"
-  # Pinned by revision (tag 1.1.0's commit) rather than version: RoyalVNCKit
-  # depends on a branch-pinned CryptoSwift fork, and SwiftPM only allows a
-  # branch sub-dependency when the parent is itself pinned by branch/revision
-  # ("unstable"). The revision keeps the build reproducible.
+  # Vendored adaptation of RoyalVNC 1.1.0 (92d4427) adding client-initiated
+  # RFB SetDesktopSize (251) support; see Packages/RoyalVNCKit/UPSTREAM.md.
   RoyalVNCKit:
-    url: https://github.com/royalapplications/royalvnc.git
-    revision: 92d4427c73817d8f849bb289ff190aa4b40c44ea
+    path: Packages/RoyalVNCKit
 
 schemes:
   DroneApp:
@@ -629,6 +626,7 @@ targets:
           - "DroneToolProtocol.swift"
           - "DroneVTScreenTracker.swift"
           - "DroneSessionMessages.swift"
+          - "DroneDisplayMessages.swift"
           - "PeerSyncReliableSend.swift"
           - "PeerSyncService.swift"
           - "SecureChannel/ActiveConnection.swift"
@@ -871,6 +869,7 @@ targets:
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
+      - Sources/Shared/DroneDisplayMessages.swift
       - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneProgramResume.swift
       - Sources/Shared/DroneGitBundleSync.swift
@@ -957,6 +956,7 @@ targets:
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
+      - Sources/Shared/DroneDisplayMessages.swift
       - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneProgramResume.swift
       - Sources/Shared/DroneToolClient.swift

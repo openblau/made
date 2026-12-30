@@ -38,6 +38,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/HostFixtures.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneDisplayMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
@@ -59,6 +60,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerEventQueue.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPorts.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerDisplay.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneResumeRecordStore.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneResumeBootstrap.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerAgentRecovery.swift" \
