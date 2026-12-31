@@ -140,6 +140,109 @@ struct AgentChatMediaTests {
         #expect(session.transcript.items.last?.content == .assistant("Image received"))
     }
 
+    @Test("An image in the composer goes along when a message is sent during a turn", arguments: [true, false])
+    func mediaSentDuringATurn(steering: Bool) async throws {
+        let fixture = try runningTurn(steering: steering, steering ? """
+        read -r steer
+        has "$steer" '"method":"_session/steering"' && has "$steer" '"text":"should say this"' && has "$steer" '"type":"image"' || exit 9
+        printf '%s\\n' '{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}'
+        read -r _
+        """ : """
+        /bin/sleep 1; printf '%s\\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+        read -r queued
+        has "$queued" '"method":"session/prompt"' && has "$queued" '"text":"should say this"' && has "$queued" '"type":"image"' || exit 9
+        read -r _
+        """)
+        let session = fixture.session
+        let controller = AgentChatPaneViewController(pane: fixture.pane, session: session)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        SnapshotCapture.mountPane(controller, in: window)
+        defer { controller.closePane(); window.close(); fixture.close() }
+        controller.updatePresentation(isActive: true, isSelected: true)
+        try await startTurn(session)
+        let composer = try #require(descendants(controller.view).compactMap { $0 as? AgentChatComposerTextView }.first)
+        let send = try #require(descendants(controller.view).compactMap { $0 as? AgentChatSendButton }.first)
+
+        composer.string = "should say this"
+        controller.textDidChange(Notification(name: NSText.didChangeNotification, object: composer))
+        session.addAttachments([.image(try png(), name: "image.png")])
+        #expect(!session.canSendDuringTurn, "The text never leaves while its image is still being added")
+        try await waitUntil { !session.isImportingAttachments && send.isEnabled }
+        #expect(send.mode == (steering ? .steer : .queue))
+        send.performClick(nil)
+        #expect(session.attachments.isEmpty && session.draft.isEmpty, "Nothing stays behind in the composer")
+        #expect((steering ? session.pendingSteerMessage : session.queuedMessage)?.media.map(\.name) == ["image.png"])
+        let waitingID = steering ? AgentChatPaneViewController.pendingSteerID : AgentChatPaneViewController.queuedPromptID
+        #expect(controller.timeline.rows.contains {
+            if case .user(let item) = $0 { item.id == waitingID && item.attachments.count == 1 } else { false }
+        }, "The waiting bubble shows the image")
+
+        try await waitUntil { session.transcript.items.contains { $0.content == .user("should say this") } }
+        let sent = try #require(session.transcript.items.last { $0.content == .user("should say this") })
+        #expect(sent.attachments.map(\.name) == ["image.png"])
+        #expect(session.steeredItemKeys == (steering ? [sent.key] : []))
+        // The agent exits when the message arrives without its image.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(session.phase == .prompting && session.queuedMessage == nil && session.composerError == nil)
+    }
+
+    @Test("An image without text can steer, and comes back when the agent refuses it or stops first")
+    func refusedSteerReturnsItsMedia() async throws {
+        let fixture = try runningTurn(steering: true, """
+        read -r steer; has "$steer" '"text"' && exit 9
+        printf '%s\\n' '{"jsonrpc":"2.0","id":4,"error":{"code":-32600,"message":"The current model does not support image input"}}'
+        read -r _; read -r _
+        """)
+        let session = fixture.session
+        defer { fixture.close() }
+        try await startTurn(session)
+        session.addAttachments([.image(try png(), name: "image.png")])
+        try await waitUntil { !session.isImportingAttachments }
+        let image = try #require(session.attachments.first)
+        session.steer("", media: session.attachments)
+        #expect(session.attachments.isEmpty && session.pendingSteer?.isEmpty == true)
+        try await waitUntil { session.pendingSteerMessage == nil }
+        #expect(session.attachments == [image] && session.draft.isEmpty)
+        #expect(session.composerError?.contains("does not support image input") == true)
+
+        session.steer("look at this", media: session.attachments)
+        session.shutDown()
+        #expect(session.attachments == [image] && session.draft == "look at this")
+        #expect(FileManager.default.fileExists(atPath: image.url.path))
+    }
+
+    @Test("Queued images merge up to the message limit, return for editing, and are deleted with the message")
+    func queuedMediaLimitsEditingAndRemoval() async throws {
+        let fixture = try runningTurn(steering: false, "read -r _")
+        let session = fixture.session
+        defer { fixture.close() }
+        try await startTurn(session)
+        let data = try png()
+        session.addAttachments((1...5).map { .image(data, name: "\($0).png") })
+        try await waitUntil { !session.isImportingAttachments }
+        session.queueForNextTurn("one", media: session.attachments)
+        session.addAttachments((6...9).map { .image(data, name: "\($0).png") })
+        try await waitUntil { !session.isImportingAttachments }
+        session.draft = "two"
+        session.queueForNextTurn(session.draft, media: session.attachments)
+        #expect(session.composerError == AgentChatAttachmentError.tooMany.localizedDescription)
+        #expect(session.queuedPrompt == "one" && session.queuedMessage?.media.count == 5)
+        #expect(session.draft == "two" && session.attachments.count == 4, "A refused message stays in the composer")
+
+        session.removeAttachment(id: try #require(session.attachments.last).id)
+        session.queueForNextTurn(session.draft, media: session.attachments)
+        #expect(session.queuedPrompt == "one\n\ntwo" && session.queuedMessage?.media.count == 8 && session.composerError == nil)
+        session.editQueuedPrompt()
+        #expect(session.draft == "one\n\ntwo" && session.attachments.map(\.name) == (1...8).map { "\($0).png" })
+
+        let files = session.attachments.map(\.url.path)
+        session.queueForNextTurn(session.draft, media: session.attachments)
+        session.clearQueuedPrompt()
+        #expect(session.queuedMessage == nil && session.attachments.isEmpty)
+        try await waitUntil { !files.contains(where: FileManager.default.fileExists(atPath:)) }
+    }
+
     @Test("A native media paste creates removable chips without inserting an image into the text")
     func nativeMediaPaste() async throws {
         let root = temporaryDirectory()
@@ -192,6 +295,46 @@ struct AgentChatMediaTests {
         pasteboard.clearContents()
         pasteboard.setString("Ordinary pasted text", forType: .string)
         #expect(!AgentChatMediaPasteboard.canRead(pasteboard))
+    }
+
+    private struct RunningTurn {
+        let pane: Pane
+        let session: AgentChatSession
+        let root: URL
+        let suite: String
+
+        @MainActor func close() {
+            session.shutDown()
+            UserDefaults().removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    /// An agent that accepts images and runs `body` once it has the first prompt (request 3).
+    private func runningTurn(steering: Bool, _ body: String) throws -> RunningTurn {
+        let suite = "AgentChatMediaTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = temporaryDirectory()
+        let launch = ACPConnection.LaunchConfiguration(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", """
+        has() { case "$1" in *"$2"*) return 0 ;; esac; return 1; }
+        read -r _
+        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}},"_meta":{"steering":{"supported":\(steering)}}}}'
+        read -r _
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"media"}}'
+        read -r _
+        """ + "\n" + body], environment: [:], currentDirectory: FileManager.default.temporaryDirectory)
+        let pane = Pane(kind: .agentChat)
+        let session = AgentChatSession(paneID: pane.id, agent: .claude, workingDirectory: NSTemporaryDirectory(), defaults: defaults,
+                                       resolveLaunch: { _, _ in .success(launch) }, attachmentDirectory: root)
+        return RunningTurn(pane: pane, session: session, root: root, suite: suite)
+    }
+
+    private func startTurn(_ session: AgentChatSession) async throws {
+        session.startIfNeeded()
+        try await waitUntil { session.phase == .ready }
+        session.draft = "first"
+        session.send()
+        #expect(session.isTurnRunning)
     }
 
     private func png() throws -> Data {

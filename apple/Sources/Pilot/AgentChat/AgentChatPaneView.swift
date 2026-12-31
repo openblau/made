@@ -216,6 +216,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         attachmentButton.contentTintColor = AgentChatPalette.color(.textMuted)
         attachmentButton.target = self
         attachmentButton.action = #selector(chooseAttachments)
+        attachmentButton.toolTip = "Attach photos or videos"
         attachmentButton.setAccessibilityLabel("Attach photos or videos")
         attachmentButton.setAccessibilityIdentifier("agent-chat.attach")
         modelPicker.onClose = { [weak self] responder in self?.modelPickerDidClose(responderAtOpen: responder) }
@@ -684,10 +685,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         let turnRunning = session.isTurnRunning
         stopButton.isHidden = !(turnRunning || session.hasBackgroundAgents)
         stopButton.update(turnRunning: turnRunning)
-        let hasDraft = !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let mode: AgentChatSendButton.Mode = !turnRunning ? .send : session.canSteer ? .steer : .queue
-        let enabled = turnRunning ? hasDraft && session.pendingSteer == nil : session.canSend
-        sendButton.update(mode: mode, enabled: enabled)
+        sendButton.update(mode: mode, enabled: turnRunning ? session.canSendDuringTurn : session.canSend)
         composer.placeholder = questions.active != nil ? "Or answer in your own words" : !turnRunning ? "Ask anything"
             : session.canSteer ? "Steer the current run…" : "Queue a message for after this turn…"
         composerChip.isHidden = !(turnRunning && session.canSteer)
@@ -697,9 +696,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         autoApproveControl.isHidden = !session.canAutoApprove
         autoApproveControl.update(on: session.isAutoApproveEnabled || session.isConfirmingAutoApprove)
         updateComposerTopRow()
-        let steering = turnRunning && session.canSteer
-        attachmentButton.isEnabled = !session.isImportingAttachments && !session.isPreparingPrompt && !steering
-        attachmentButton.toolTip = steering ? "Attachments can't be sent while steering a running turn" : "Attach photos or videos"
+        attachmentButton.isEnabled = !session.isImportingAttachments && !session.isPreparingPrompt
     }
 
     private func renderTimeline() {
@@ -725,15 +722,16 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         // the delivered user message marked "Sent to running turn" (§1.3).
         var captions: [String: String] = [:]
         for key in session.steeredItemKeys { captions[key] = "Sent to running turn" }
-        if let pending = session.pendingSteer {
-            let item = AgentChatItem(id: Self.pendingSteerID, content: .user(pending))
+        if let pending = session.pendingSteerMessage {
+            let item = AgentChatItem(id: Self.pendingSteerID, content: .user(pending.text), attachments: pending.media)
             rows.append(.user(item))
             captions[item.key] = "Sending to running turn…"
         }
         // A queued prompt waits at the end of the conversation.
         var queuedKey: String?
-        if let queued = session.queuedPrompt {
-            let item = AgentChatItem(id: Self.queuedPromptID, content: .user(queued), revision: queued.hashValue)
+        if let queued = session.queuedMessage {
+            let item = AgentChatItem(id: Self.queuedPromptID, content: .user(queued.text), attachments: queued.media,
+                                     revision: queued.text.hashValue)
             rows.append(.user(item))
             captions[item.key] = "Queued for after this turn"
             queuedKey = item.key
@@ -904,9 +902,12 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     private func sendDraft() {
         session.draft = composer.string
         if session.isTurnRunning {
-            let text = session.draft
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            if session.canSteer { session.steer(text) } else { session.queueForNextTurn(text) }
+            guard session.canSendDuringTurn else { return }
+            if session.canSteer {
+                session.steer(session.draft, media: session.attachments)
+            } else {
+                session.queueForNextTurn(session.draft, media: session.attachments)
+            }
         } else {
             guard session.phase == .ready else { return }
             session.send()

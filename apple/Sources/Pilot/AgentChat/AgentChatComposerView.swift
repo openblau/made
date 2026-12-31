@@ -140,7 +140,7 @@ final class AgentChatComposerCard: NSView {
 
 /// Keeps native button focus, keyboard activation and accessibility while
 /// drawing the compact circular send action used inside the composer. While
-/// a turn runs, a non-empty draft is sent as a steer or queued instead.
+/// a turn runs, the message is sent as a steer or queued instead.
 @MainActor
 final class AgentChatSendButton: NSButton {
     enum Mode: Equatable { case send, steer, queue }

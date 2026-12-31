@@ -393,19 +393,23 @@ relaunching.
   permission request `cancelled`. Calls still running become stopped. Subagents
   the agent keeps running are shown as background rather than stopped.
 - **Steer** is used only when the agent's `initialize` result advertises
-  `_meta.steering.supported`. Text sent during a turn then goes to
+  `_meta.steering.supported`. A message sent during a turn then goes to
   `_session/steering` with `_meta.steering.idleBehavior = "promptRequired"`,
-  without attachments. The user bubble appears once the agent reports
-  `injected`. A `promptRequired` answer queues the text while the turn runs,
-  sends it at once if the turn already ended with `end_turn`, and otherwise
-  returns it to the draft. A failure, an unrecognized outcome, or no answer
-  within 15 seconds returns the text to the draft with an error.
+  with its attachments encoded as in a prompt. The user bubble appears once the
+  agent reports `injected`. A `promptRequired` answer queues the message while
+  the turn runs, sends it at once if the turn already ended with `end_turn`, and
+  otherwise returns it to the composer. A failure (such as a model without image
+  input), an unrecognized outcome, or no answer within 15 seconds returns the
+  text and attachments to the composer with an error.
 - **Queue for next turn** applies to agents that do not advertise steering.
-  Queued text fills one slot (later text is appended) and shows as an outlined
-  bubble, "Queued for after this turn". It can be edited or removed there, and
-  is sent only after the turn ends with stop reason `end_turn`.
-  Any other ending returns it to the draft, as do stopping, restarting, or
+  The queued message fills one slot (later text and attachments are appended,
+  up to the limit for one message) and shows as an outlined bubble, "Queued for
+  after this turn". It can be removed there, which also deletes its attachment
+  copies, and is sent only after the turn ends with stop reason `end_turn`.
+  Any other ending returns it to the composer, as do stopping, restarting, or
   switching the agent and a closed connection.
+- A message is not steered or queued while its attachments are still being
+  added.
 - **Ask to retry…** (failed steps) and **Ask to continue…** (failed agents)
   only pre-fill the composer with a redacted request naming the step or agent.
   They never send, and never resume a tool call. Ask to retry is not offered

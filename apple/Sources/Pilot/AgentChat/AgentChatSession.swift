@@ -94,10 +94,12 @@ final class AgentChatSession {
     private(set) var lastTurnUsage: NormalizedTurnUsage?
     private(set) var sessionUsage: NormalizedTurnUsage?
     /// One editable, removable slot sent after the turn ends with end_turn.
-    private(set) var queuedPrompt: String?
-    /// Text sent with `_session/steering` and not answered yet: the pending
-    /// user bubble. Cleared when the agent answers.
-    private(set) var pendingSteer: String?
+    private(set) var queuedMessage: HeldMessage?
+    var queuedPrompt: String? { queuedMessage?.text }
+    /// Sent with `_session/steering` and not answered yet: the pending user
+    /// bubble. Cleared when the agent answers.
+    private(set) var pendingSteerMessage: HeldMessage?
+    var pendingSteer: String? { pendingSteerMessage?.text }
     /// Keys of user items the agent accepted into a running turn ("Sent to
     /// running turn"); the agent does not echo steered text itself.
     private(set) var steeredItemKeys: Set<String> = []
@@ -171,9 +173,16 @@ final class AgentChatSession {
     var pendingPermission: ACPPermissionRequest? { permissionQueue.first }
 
     var canSend: Bool {
-        phase == .ready && !isChangingModel && !isImportingAttachments && !isPreparingPrompt
-            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        phase == .ready && !isChangingModel && !isImportingAttachments && !isPreparingPrompt && hasComposerContent
     }
+
+    /// While a turn runs, the composer can be steered with or queued. Media
+    /// still being added holds the message back, so it never leaves without it.
+    var canSendDuringTurn: Bool {
+        isTurnRunning && pendingSteerMessage == nil && !isImportingAttachments && hasComposerContent
+    }
+
+    private var hasComposerContent: Bool { !HeldMessage(draft, media: attachments).isEmpty }
 
     var isTurnRunning: Bool { phase == .prompting }
 
@@ -233,7 +242,7 @@ final class AgentChatSession {
     /// Stops the agent process. The transcript stays visible and the session
     /// ID stays saved, so `start()` can pick the conversation back up. An
     /// open turn ends as cancelled, open approvals as `.agentStopped`, and
-    /// unsent steer or queued text returns to the draft.
+    /// unsent steer or queued message returns to the composer.
     func shutDown() {
         resetAutoApprove()
         changingConfigOptionID = nil
@@ -241,7 +250,7 @@ final class AgentChatSession {
         finishOpenTurn(stopReason: "cancelled")
         record(transcript.stopAllSessions(stopReason: "cancelled", now: now()))
         stopOpenApprovals()
-        returnUnsentTextToDraft()
+        returnUnsentMessagesToDraft()
         generation += 1
         lifecycleTask?.cancel()
         eventTask?.cancel()
@@ -423,7 +432,7 @@ final class AgentChatSession {
     /// Only the final, unanswered message of a successful live turn may
     /// become a form. A plan can trail the message in the transcript.
     var questionCandidate: AgentChatItem? {
-        guard phase == .ready, lastStopReason == "end_turn", !transcript.isReplaying else { return nil }
+        guard phase == .ready, lastStopReason == "end_turn", !transcript.isReplaying, queuedMessage == nil else { return nil }
         for item in transcript.items.reversed() {
             if case .plan = item.content { continue }
             guard case .assistant = item.content, !item.isReplayed else { return nil }
@@ -461,10 +470,7 @@ final class AgentChatSession {
     /// Encodes attachments off the main actor, then submits. A composer send
     /// clears the draft and attachments; a resend leaves them alone.
     private func prepareAndSubmit(text: String, media: [AgentChatAttachment], fromComposer: Bool) {
-        if let remote, media.contains(where: { !$0.isImage || agentInfo?.supportsImages != true }) {
-            composerError = "\(remote.target.name) can't open this attachment, because it stays on this Mac. Remove it, or choose Local."
-            return
-        }
+        guard canDeliver(media) else { return }
         guard !media.isEmpty else { submit(text: text, media: [], blocks: [], fromComposer: fromComposer); return }
         let supportsImages = agentInfo?.supportsImages == true
         let generation = generation
@@ -472,9 +478,7 @@ final class AgentChatSession {
         composerError = nil
         Task {
             do {
-                let blocks = try await Task.detached {
-                    try media.map { try $0.promptContent(supportsImages: supportsImages) }
-                }.value
+                let blocks = try await Self.promptContent(media, supportsImages: supportsImages)
                 guard generation == self.generation else { return }
                 isPreparingPrompt = false
                 submit(text: text, media: media, blocks: blocks, fromComposer: fromComposer)
@@ -574,11 +578,11 @@ final class AgentChatSession {
         }
         finishOpenTurn(stopReason: stopReason)
         phase = .ready
-        guard let queued = queuedPrompt else { return }
-        queuedPrompt = nil
+        guard let queued = queuedMessage else { return }
         if stopReason == "end_turn" {
-            submit(text: queued, media: [], blocks: [], fromComposer: false)
+            sendQueued(queued)
         } else {
+            queuedMessage = nil
             restoreToDraft(queued)
         }
     }
@@ -636,66 +640,77 @@ final class AgentChatSession {
         }
     }
 
-    /// Injects `text` into the running turn (`_session/steering`), never with
-    /// attachments. Injected → "Sent to running turn"; promptRequired → queued
-    /// (sent now if the turn already ended); failure, error, or `steerTimeout`
-    /// → the text returns to the draft with a composerError.
-    func steer(_ text: String) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, canSteer, pendingSteer == nil, let connection, let rootSessionID else { return }
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+    /// Injects `text` and `media` into the running turn (`_session/steering`).
+    /// Injected → "Sent to running turn"; promptRequired → queued (sent now if
+    /// the turn already ended); failure, error, or `steerTimeout` → both return
+    /// to the composer with a composerError.
+    func steer(_ text: String, media: [AgentChatAttachment] = []) {
+        let message = HeldMessage(text, media: media)
+        guard !message.isEmpty, canSteer, pendingSteerMessage == nil, let connection, let rootSessionID,
+              canDeliver(media) else { return }
+        takeFromComposer(message)
         composerError = nil
-        pendingSteer = text
+        pendingSteerMessage = message
+        let supportsImages = agentInfo?.supportsImages == true
         let generation = generation
         let timeout = steerTimeout
         Task {
+            var blocks: [JSONValue] = []
             let outcome: ACPSteerOutcome
             do {
+                blocks = try await Self.promptContent(media, supportsImages: supportsImages)
+                guard generation == self.generation, pendingSteerMessage == message else { return }
                 outcome = ACPSteerOutcome(try await connection.request(
-                    ACP.Method.steer, params: ACP.steerParams(sessionID: rootSessionID, text: text), timeout: timeout
+                    ACP.Method.steer, params: ACP.steerParams(sessionID: rootSessionID, text: message.text, attachments: blocks),
+                    timeout: timeout
                 ))
             } catch ACPConnectionError.timedOut {
                 outcome = .failed("The agent did not answer in time.")
             } catch {
                 outcome = .failed(error.localizedDescription)
             }
-            guard generation == self.generation, pendingSteer == text else { return }
-            pendingSteer = nil
+            guard generation == self.generation, pendingSteerMessage == message else { return }
+            pendingSteerMessage = nil
             switch outcome {
             case .injected:
-                transcript.appendUser(text)
+                transcript.appendUser(message.text, attachments: media)
                 if let key = transcript.items.last?.key { steeredItemKeys.insert(key) }
             case .promptRequired where phase == .ready && lastStopReason == "end_turn":
                 // The turn ended normally before the steer arrived: it is the
                 // queued prompt, flushed now. Any other ending restores it.
-                submit(text: text, media: [], blocks: [], fromComposer: false)
+                submit(text: message.text, media: media, blocks: blocks, fromComposer: false)
             case .promptRequired where isTurnRunning:
-                queuedPrompt = queuedPrompt.map { $0 + "\n\n" + text } ?? text
+                if !enqueue(message) { restoreToDraft(message) }
             case .promptRequired:
-                restoreToDraft(text)
+                restoreToDraft(message)
             case .failed(let reason):
-                restoreToDraft(text)
+                restoreToDraft(message)
                 composerError = "Could not steer the running turn: " + Self.redactedLine(reason, limit: 200)
             }
         }
     }
 
-    /// Fills the single queued slot (appending to text already queued); sent
-    /// only after stopReason end_turn, otherwise restored to the draft.
+    /// Fills the single queued slot (appending to a message already queued);
+    /// sent only after stopReason end_turn, otherwise restored to the composer.
     /// Cleared on shutDown, switchAgent, a new conversation, or a new session.
-    func queueForNextTurn(_ text: String) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, isTurnRunning else { return }
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
-        queuedPrompt = queuedPrompt.map { $0 + "\n\n" + text } ?? text
+    func queueForNextTurn(_ text: String, media: [AgentChatAttachment] = []) {
+        let message = HeldMessage(text, media: media)
+        guard !message.isEmpty, isTurnRunning, enqueue(message) else { return }
+        takeFromComposer(message)
+        composerError = nil
     }
 
-    func clearQueuedPrompt() { queuedPrompt = nil }
+    /// Discards the queued message and the copies of its media.
+    func clearQueuedPrompt() {
+        guard let queued = queuedMessage else { return }
+        queuedMessage = nil
+        Task.detached { queued.media.forEach(AgentChatAttachmentStore.remove) }
+    }
 
-    /// Moves the queued text back into the draft for editing.
+    /// Moves the queued message back into the composer for editing.
     func editQueuedPrompt() {
-        guard let queued = queuedPrompt else { return }
-        queuedPrompt = nil
+        guard let queued = queuedMessage else { return }
+        queuedMessage = nil
         restoreToDraft(queued)
     }
 
@@ -793,7 +808,7 @@ final class AgentChatSession {
                 guard generation == self.generation else { return }
                 rootSessionID = sessionID
                 transcript.isReplaying = false
-                queuedPrompt = nil
+                queuedMessage = nil
                 AgentChatPaneStore.setSessionID(sessionID, for: paneID, agent: agent, defaults: defaults)
                 pendingContext = movedTranscript.flatMap(AgentConversationText.render)
                 if pendingContext != nil {
@@ -1043,7 +1058,7 @@ final class AgentChatSession {
         // Background subagents died with the process.
         record(transcript.stopAllSessions(stopReason: nil, now: now()))
         stopOpenApprovals()
-        returnUnsentTextToDraft()
+        returnUnsentMessagesToDraft()
         self.connection = nil
         rootSessionID = nil
         if reason == .closedByClient { return }
@@ -1079,16 +1094,16 @@ final class AgentChatSession {
         draft = ahead ? text + "\n\n" + draft : draft + "\n\n" + text
     }
 
-    /// Unsent steer text and the queued prompt go back to the draft rather
-    /// than being lost or sent to a different session.
-    private func returnUnsentTextToDraft() {
-        if let pendingSteer {
-            self.pendingSteer = nil
-            restoreToDraft(pendingSteer)
+    /// An unanswered steer and the queued message go back to the composer
+    /// rather than being lost or sent to a different session.
+    private func returnUnsentMessagesToDraft() {
+        if let steer = pendingSteerMessage {
+            pendingSteerMessage = nil
+            restoreToDraft(steer)
         }
-        if let queuedPrompt {
-            self.queuedPrompt = nil
-            restoreToDraft(queuedPrompt)
+        if let queued = queuedMessage {
+            queuedMessage = nil
+            restoreToDraft(queued)
         }
     }
 
@@ -1135,7 +1150,7 @@ final class AgentChatSession {
         context = nil
         lastTurnUsage = nil
         sessionUsage = nil
-        queuedPrompt = nil
+        queuedMessage = nil
         steeredItemKeys = []
         sendAgainNoticeKey = nil
         lastSubmission = nil
@@ -1194,5 +1209,96 @@ final class AgentChatSession {
 
     private static var clientVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+}
+
+// MARK: - Messages sent during a turn
+
+extension AgentChatSession {
+    /// Text and media written while a turn runs, until the agent has them.
+    struct HeldMessage: Equatable {
+        var text: String
+        var media: [AgentChatAttachment]
+
+        init(_ text: String, media: [AgentChatAttachment]) {
+            self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.media = media
+        }
+
+        var isEmpty: Bool { text.isEmpty && media.isEmpty }
+
+        func appending(_ next: HeldMessage) -> HeldMessage {
+            HeldMessage([text, next.text].filter { !$0.isEmpty }.joined(separator: "\n\n"), media: media + next.media)
+        }
+    }
+
+    /// False, with a composerError, when one message can't carry `media` to the agent.
+    private func canDeliver(_ media: [AgentChatAttachment]) -> Bool {
+        if media.count > AgentChatAttachmentStore.maximumCount {
+            composerError = AgentChatAttachmentError.tooMany.localizedDescription
+            return false
+        }
+        if let remote, media.contains(where: { !$0.isImage || agentInfo?.supportsImages != true }) {
+            composerError = "\(remote.target.name) can't open this attachment, because it stays on this Mac. Remove it, or choose Local."
+            return false
+        }
+        return true
+    }
+
+    /// Reads and encodes `media` off the main actor.
+    private static func promptContent(_ media: [AgentChatAttachment], supportsImages: Bool) async throws -> [JSONValue] {
+        guard !media.isEmpty else { return [] }
+        return try await Task.detached { try media.map { try $0.promptContent(supportsImages: supportsImages) } }.value
+    }
+
+    /// False, with a composerError, when the slot can't take the message's media.
+    private func enqueue(_ message: HeldMessage) -> Bool {
+        let queued = queuedMessage?.appending(message) ?? message
+        guard canDeliver(queued.media) else { return false }
+        queuedMessage = queued
+        return true
+    }
+
+    /// Media is read first. The message keeps its slot until then, so removing
+    /// it or stopping the agent still works, and a turn that started in the
+    /// meantime sends it when it ends.
+    private func sendQueued(_ queued: HeldMessage) {
+        guard !queued.media.isEmpty else {
+            queuedMessage = nil
+            submit(text: queued.text, media: [], blocks: [], fromComposer: false)
+            return
+        }
+        let supportsImages = agentInfo?.supportsImages == true
+        let generation = generation
+        isPreparingPrompt = true
+        Task {
+            do {
+                let blocks = try await Self.promptContent(queued.media, supportsImages: supportsImages)
+                guard generation == self.generation else { return }
+                isPreparingPrompt = false
+                guard queuedMessage == queued, phase == .ready else { return }
+                queuedMessage = nil
+                submit(text: queued.text, media: queued.media, blocks: blocks, fromComposer: false)
+            } catch {
+                guard generation == self.generation else { return }
+                isPreparingPrompt = false
+                guard queuedMessage == queued else { return }
+                queuedMessage = nil
+                restoreToDraft(queued)
+                composerError = "Could not prepare attachments: " + redactInline(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Empties the composer of what `message` took from it.
+    private func takeFromComposer(_ message: HeldMessage) {
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == message.text { draft = "" }
+        attachments.removeAll(where: message.media.contains)
+    }
+
+    /// Puts a held message back in the composer, ahead of what is there now.
+    private func restoreToDraft(_ message: HeldMessage) {
+        if !message.text.isEmpty { restoreToDraft(message.text) }
+        attachments = message.media + attachments
     }
 }

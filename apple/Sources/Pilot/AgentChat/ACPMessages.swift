@@ -52,8 +52,11 @@ enum ACP {
 
     /// `context` is background for the agent, ahead of what the user wrote.
     static func promptParams(sessionID: String, text: String, attachments: [JSONValue] = [], context: String? = nil) -> JSONValue {
-        let textBlocks: [JSONValue] = [context ?? "", text].filter { !$0.isEmpty }.map { ["type": "text", "text": .string($0)] }
-        return ["sessionId": .string(sessionID), "prompt": .array(textBlocks + attachments)]
+        ["sessionId": .string(sessionID), "prompt": .array(textBlocks([context ?? "", text]) + attachments)]
+    }
+
+    private static func textBlocks(_ texts: [String]) -> [JSONValue] {
+        texts.filter { !$0.isEmpty }.map { ["type": "text", "text": .string($0)] }
     }
 
     static func cancelParams(sessionID: String) -> JSONValue {
@@ -67,12 +70,12 @@ enum ACP {
         return ["outcome": ["outcome": "selected", "optionId": .string(optionID)]]
     }
 
-    /// Injects text into the running turn. `promptRequired` asks the agent to
-    /// report an idle session instead of starting a new turn from the text.
-    static func steerParams(sessionID: String, text: String) -> JSONValue {
+    /// Injects a message into the running turn. `promptRequired` asks the agent
+    /// to report an idle session instead of starting a new turn from it.
+    static func steerParams(sessionID: String, text: String, attachments: [JSONValue] = []) -> JSONValue {
         [
             "sessionId": .string(sessionID),
-            "prompt": [["type": "text", "text": .string(text)]],
+            "prompt": .array(textBlocks([text]) + attachments),
             "_meta": ["steering": ["idleBehavior": "promptRequired"]],
         ]
     }
