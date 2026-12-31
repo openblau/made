@@ -1,6 +1,56 @@
 import CryptoKit
 import Foundation
 
+extension DroneProtocol {
+    private static let legacyCapabilitySet: Set<String> = [
+        "terminal.v1", "terminal.v2", terminalCompressionCapability, terminalAttachSnapshotCapability,
+        "status.v1", "softClose.v1", "programResume.v1", toolsV1Capability, toolsV2Capability,
+        "binary.v1", "fleet.v1", "leases.v1", keepaliveCapability, sessionResumeCapability,
+        muxCapability, rekeyCapability, "pqc.v1", eventsCapability, "ports.v1", "portForward.v1",
+        "flow.v1", "binary.v2", "pipe.v1", "pipe.v2", pipeHalfCloseCapability,
+        syncWindowCapability, syncLZFSECapability, transferCapability, "mlkem768.v1",
+    ]
+
+    /// Capabilities understood by peers enforcing the legacy 32-capability
+    /// `DroneHello` validation ceiling (`DroneLimits.legacyMaxCapabilities`),
+    /// i.e., `droned` builds prior to the v2 `maxCapabilities = 64` increase.
+    static var legacyCompatibleCapabilities: [String] {
+        supportedCapabilities.filter { legacyCapabilitySet.contains($0) }
+    }
+}
+
+extension DroneHello {
+    /// Returns a copy trimmed to legacy-compatible capabilities (`<= 32`) when
+    /// `capabilities.count` exceeds `DroneLimits.legacyMaxCapabilities` so older
+    /// `droned` hosts that enforce the 32-capability ceiling can complete the
+    /// Noise handshake without downgrading modern hosts.
+    func legacyCapabilityFallback() -> DroneHello? {
+        guard capabilities.count > DroneLimits.legacyMaxCapabilities else { return nil }
+        let legacySet = Set(DroneProtocol.legacyCompatibleCapabilities)
+        let filtered = capabilities.filter { legacySet.contains($0) }
+        let capped = Array(
+            (filtered.isEmpty ? capabilities : filtered).prefix(DroneLimits.legacyMaxCapabilities)
+        )
+        guard !capped.isEmpty, capped.count < capabilities.count else { return nil }
+        var copy = DroneHello(
+            supportedVersions: supportedVersions,
+            capabilities: capped,
+            selectedVersion: selectedVersion,
+            displayName: displayName,
+            hostName: hostName,
+            hardwareModel: hardwareModel,
+            processor: processor,
+            workerProfile: workerProfile
+        )
+        copy.resumeToken = capped.contains(DroneProtocol.sessionResumeCapability) ? resumeToken : nil
+        copy.keyExchange = keyExchange
+        copy.pqc = pqc
+        copy.managedBy = managedBy
+        copy.policyDigest = policyDigest
+        return copy
+    }
+}
+
 enum DroneNoiseSuite: UInt8, Sendable {
     case ik25519 = 0
     case ik25519Psk2 = 1
@@ -238,11 +288,20 @@ enum DroneHandshake {
         peerHello.keyExchange = flight.suite == .ik25519 ? nil : flight.suite.label
         peerHello.pqc = flight.suite == .ik25519 ? nil : true
         let responseHello = try peerHello.response()
+        let offersPostLegacyCapabilities = peerHello.capabilities.count > DroneLimits.legacyMaxCapabilities
+            || peerHello.capabilities.contains(DroneProtocol.execV1Capability)
+            || peerHello.capabilities.contains(DroneProtocol.syncCleanCapability)
+            || peerHello.capabilities.contains(DroneProtocol.flowV2Capability)
+            || peerHello.capabilities.contains(DroneProtocol.transferV2Capability)
+            || peerHello.capabilities.contains(DroneProtocol.displayV1Capability)
+        let replyCapabilityLimit = offersPostLegacyCapabilities
+            ? DroneLimits.maxCapabilities
+            : DroneLimits.legacyMaxCapabilities
         var commonCapabilities = Set(hello.capabilities).intersection(responseHello.capabilities)
         if commonCapabilities.contains(DroneProtocol.fleetCapability) {
             for capability in hello.capabilities
             where DroneProtocol.isWorkerAdvertisedCapability(capability)
-                && commonCapabilities.count < DroneLimits.maxCapabilities {
+                && commonCapabilities.count < replyCapabilityLimit {
                 commonCapabilities.insert(capability)
             }
         }

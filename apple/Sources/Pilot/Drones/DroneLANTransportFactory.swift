@@ -237,7 +237,24 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 raceToken: effectiveRaceToken,
                 isUpgradeProbe: effectiveUpgrade
             )
-        } catch let failure as AttemptFailure {
+        } catch let initialFailure as AttemptFailure {
+            try Task.checkCancellation()
+            var failure = initialFailure
+            if failure.stage == .noiseHandshake,
+               failure.error == .disconnected,
+               let legacyRequest = Self.legacyCapabilityFallback(for: request) {
+                do {
+                    return try await attempt(
+                        legacyRequest,
+                        resolved: normalizedHostPort,
+                        mode: .connect,
+                        raceToken: effectiveRaceToken,
+                        isUpgradeProbe: effectiveUpgrade
+                    )
+                } catch let fallbackFailure as AttemptFailure {
+                    failure = fallbackFailure
+                }
+            }
             try Task.checkCancellation()
             let error = failure.error
             let isPostTCP = failure.stage == .noiseHandshake
@@ -285,6 +302,8 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         resolved: DroneResolvedEndpoint?,
         mode: AttemptMode
     ) async throws -> any DroneConnection {
+        let peerID = DronePeerID(rawValue: request.droneID)
+        let pinBefore = try? pairingStore.pinnedKey(for: peerID)?.rawRepresentation
         do {
             return try await attempt(
                 request,
@@ -294,8 +313,36 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 isUpgradeProbe: false
             )
         } catch let failure as AttemptFailure {
+            try Task.checkCancellation()
+            if failure.stage == .noiseHandshake,
+               failure.error == .disconnected,
+               let legacyRequest = Self.legacyCapabilityFallback(for: request),
+               let pinAfter = try? pairingStore.pinnedKey(for: peerID)?.rawRepresentation,
+               pinBefore == nil || (mode.isAutoEnroll && pinAfter == pinBefore) {
+                do {
+                    return try await attempt(
+                        legacyRequest,
+                        resolved: resolved,
+                        mode: .connect,
+                        raceToken: nil,
+                        isUpgradeProbe: false,
+                        reportAsAutoEnroll: mode.isAutoEnroll
+                    )
+                } catch let fallbackFailure as AttemptFailure {
+                    throw fallbackFailure.error
+                }
+            }
             throw failure.error
         }
+    }
+
+    private static func legacyCapabilityFallback(
+        for request: DroneTransportRequest
+    ) -> DroneTransportRequest? {
+        guard let fallbackHello = request.hello.legacyCapabilityFallback() else { return nil }
+        var copy = request
+        copy.hello = fallbackHello
+        return copy
     }
 
     private enum AttemptMode {
@@ -314,7 +361,8 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         resolved: DroneResolvedEndpoint?,
         mode: AttemptMode,
         raceToken: UUID?,
-        isUpgradeProbe: Bool
+        isUpgradeProbe: Bool,
+        reportAsAutoEnroll: Bool? = nil
     ) async throws -> any DroneConnection {
         let peerID = DronePeerID(rawValue: request.droneID)
         let id = DroneConnectionID()
@@ -327,7 +375,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 pendingConnections[id] = PendingConnection(
                     peerID: peerID,
                     expectedIdentityFingerprint: request.expectedIdentityFingerprint,
-                    isAutoEnroll: mode.isAutoEnroll,
+                    isAutoEnroll: reportAsAutoEnroll ?? mode.isAutoEnroll,
                     raceToken: raceToken,
                     isUpgradeProbe: isUpgradeProbe,
                     continuation: continuation
