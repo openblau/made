@@ -7,7 +7,7 @@ import Foundation
 //
 // Model (WP1 owns ACPMessages.swift, AgentTranscript.swift):
 // - ACPToolLocation, ACPToolContent, ACPBoundedJSON, ACPSteerOutcome,
-//   ACP.Method.steer/.cancelRequest, ACP.steerParams(sessionID:text:),
+//   ACP.Method.steer/.cancelRequest, ACP.steerParams(sessionID:text:attachments:),
 //   new fields on ACPToolCallFields, ACPSubagentState, ACPPermissionRequest,
 //   ACPAgentInfo.supportsSteering, ACPUpdate.agentThought(text:messageID:)
 //   — ACPMessages.swift.
@@ -18,8 +18,8 @@ import Foundation
 //   finishTurn, recordApproval, resolveApproval, stepStats, stepDetails,
 //   isReplaying, maximumChildSessions — AgentTranscript.swift.
 // Session (WP2 owns AgentChatSession.swift, ACPConnection.swift):
-// - init(now:), isTurnRunning, hasBackgroundAgents, canSteer, steer(_:),
-//   queueForNextTurn(_:), queuedPrompt, prefillAskToRetry(stepKey:),
+// - init(now:), isTurnRunning, hasBackgroundAgents, canSteer, steer(_:media:),
+//   queueForNextTurn(_:media:), queuedPrompt, prefillAskToRetry(stepKey:),
 //   prefillAskToContinue(childSessionID:), sendAgain(), dismissPermission(_:),
 //   recentEvents, eventSequence.
 // Pure presentation (WP3):

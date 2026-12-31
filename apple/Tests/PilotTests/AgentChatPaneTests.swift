@@ -36,7 +36,7 @@ struct AgentChatPaneTests {
         #expect(controller.composerChip.isHidden == !steering)
         if steering { #expect(controller.composerChip.label.stringValue == "Steering current run") }
         let attach = try #require(harness.identified("agent-chat.attach") as? NSButton)
-        #expect(attach.isEnabled == !steering, "No attachments while steering")
+        #expect(attach.isEnabled, "A steer or a queued message can carry attachments")
 
         harness.type("Also check lint")
         #expect(send.isEnabled)
