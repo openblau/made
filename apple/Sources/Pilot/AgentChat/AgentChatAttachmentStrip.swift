@@ -19,6 +19,7 @@ final class AgentChatAttachmentStrip: NSView {
             addSubview(chip)
             return chip
         }
+        if attachments.isEmpty { measuredHeight = 0 }
         needsLayout = true
         invalidateIntrinsicContentSize()
     }

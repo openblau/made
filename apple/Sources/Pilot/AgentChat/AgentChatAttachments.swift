@@ -181,11 +181,12 @@ enum AgentChatMediaPasteboard {
 
     static func inputs(_ pasteboard: NSPasteboard) -> [AgentChatAttachmentInput] {
         let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        if !urls.isEmpty {
-            return urls.filter {
-                let type = UTType(filenameExtension: $0.pathExtension)
-                return type?.conforms(to: .image) == true || type?.conforms(to: .movie) == true
-            }.prefix(AgentChatAttachmentStore.maximumCount + 1).map { .file($0) }
+        let mediaURLs = urls.filter {
+            let type = UTType(filenameExtension: $0.pathExtension)
+            return type?.conforms(to: .image) == true || type?.conforms(to: .movie) == true
+        }
+        if !mediaURLs.isEmpty {
+            return mediaURLs.prefix(AgentChatAttachmentStore.maximumCount + 1).map { .file($0) }
         }
         return (pasteboard.pasteboardItems ?? []).prefix(AgentChatAttachmentStore.maximumCount + 1).compactMap { item in
             guard let type = item.availableType(from: Array(types.dropFirst())), let data = item.data(forType: type) else { return nil }
