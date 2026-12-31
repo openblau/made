@@ -67,12 +67,13 @@ enum ACP {
         return ["outcome": ["outcome": "selected", "optionId": .string(optionID)]]
     }
 
-    /// Injects text into the running turn. `promptRequired` asks the agent to
-    /// report an idle session instead of starting a new turn from the text.
-    static func steerParams(sessionID: String, text: String) -> JSONValue {
-        [
+    /// Injects content blocks into the running turn. `promptRequired` asks the
+    /// agent to report an idle session instead of starting a new turn.
+    static func steerParams(sessionID: String, text: String, attachments: [JSONValue] = []) -> JSONValue {
+        let textBlocks: [JSONValue] = text.isEmpty ? [] : [["type": "text", "text": .string(text)]]
+        return [
             "sessionId": .string(sessionID),
-            "prompt": [["type": "text", "text": .string(text)]],
+            "prompt": .array(textBlocks + attachments),
             "_meta": ["steering": ["idleBehavior": "promptRequired"]],
         ]
     }

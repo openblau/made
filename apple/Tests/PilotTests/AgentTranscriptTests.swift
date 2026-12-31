@@ -227,6 +227,17 @@ struct AgentTranscriptTests {
             "prompt": [["type": "text", "text": "Use tabs"]],
             "_meta": ["steering": ["idleBehavior": "promptRequired"]],
         ])
+        let imageBlock: JSONValue = ["type": "image", "mimeType": "image/png", "data": "AAAA"]
+        #expect(ACP.steerParams(sessionID: "s", text: "Look here", attachments: [imageBlock]) == [
+            "sessionId": "s",
+            "prompt": [["type": "text", "text": "Look here"], imageBlock],
+            "_meta": ["steering": ["idleBehavior": "promptRequired"]],
+        ])
+        #expect(ACP.steerParams(sessionID: "s", text: "", attachments: [imageBlock]) == [
+            "sessionId": "s",
+            "prompt": [imageBlock],
+            "_meta": ["steering": ["idleBehavior": "promptRequired"]],
+        ])
         #expect(ACPSteerOutcome(["outcome": "injected"]) == .injected)
         #expect(ACPSteerOutcome(["outcome": "promptRequired", "reason": "noRunningTurn"]) == .promptRequired)
         if case .failed(let message) = ACPSteerOutcome(["outcome": "sk-secret-outcome"]) {

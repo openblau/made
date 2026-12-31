@@ -192,6 +192,136 @@ struct AgentChatMediaTests {
         pasteboard.clearContents()
         pasteboard.setString("Ordinary pasted text", forType: .string)
         #expect(!AgentChatMediaPasteboard.canRead(pasteboard))
+        let noteURL = root.appendingPathComponent("note.txt")
+        try Data("hello".utf8).write(to: noteURL)
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(noteURL.absoluteString, forType: .fileURL)
+        item.setData(try png(), forType: .png)
+        pasteboard.writeObjects([item])
+        #expect(AgentChatMediaPasteboard.inputs(pasteboard).count == 1)
+    }
+
+    @Test("Steered and queued prompts include attached images and restore them on failure or cancel")
+    func steerAndQueueCarryAttachedImages() async throws {
+        let root = temporaryDirectory()
+        let suite = "AgentChatMediaTests.SteerQueue.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+
+        // 1. Steering sends inline image blocks in `_session/steering`, clears composer attachments,
+        // records the attachment on the steered user message, and restores attachments on failure.
+        let steerLaunch = ACPConnection.LaunchConfiguration(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", #"""
+        read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}},"_meta":{"steering":{"supported":true}}}}'
+        read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"steer-media"}}'
+        read -r _
+        read -r steer1
+        case "$steer1" in *'"method":"_session/steering"'*) ;; *) exit 11 ;; esac
+        case "$steer1" in *'"type":"image"'*) ;; *) exit 11 ;; esac
+        case "$steer1" in *'"Look at this"'*) ;; *) exit 11 ;; esac
+        printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}'
+        read -r steer2
+        case "$steer2" in *'"method":"_session/steering"'*) ;; *) exit 12 ;; esac
+        case "$steer2" in *'"type":"image"'*) ;; *) exit 12 ;; esac
+        printf '%s\n' '{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Rejected"}}'
+        read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+        read -r _
+        """#], environment: [:], currentDirectory: FileManager.default.temporaryDirectory)
+        let steerPane = Pane(kind: .agentChat)
+        let steerSession = AgentChatSession(
+            paneID: steerPane.id, agent: .claude, workingDirectory: NSTemporaryDirectory(), defaults: defaults,
+            resolveLaunch: { _, _ in .success(steerLaunch) }, attachmentDirectory: root
+        )
+        defer { steerSession.shutDown() }
+        steerSession.start()
+        try await waitUntil { steerSession.phase == .ready }
+        steerSession.draft = "Start turn"
+        steerSession.send()
+        try await waitUntil { steerSession.isTurnRunning && steerSession.canSteer }
+
+        steerSession.addAttachments([.image(try png(), name: "shot1.png")])
+        try await waitUntil { !steerSession.isImportingAttachments && steerSession.attachments.count == 1 }
+        steerSession.draft = "Look at this"
+        steerSession.steer(steerSession.draft, attachments: steerSession.attachments)
+        #expect(steerSession.draft.isEmpty)
+        #expect(steerSession.attachments.isEmpty)
+        #expect(steerSession.pendingSteerAttachments.count == 1)
+        try await waitUntil { steerSession.pendingSteer == nil }
+        let delivered = try #require(steerSession.transcript.items.last)
+        #expect(delivered.content == .user("Look at this"))
+        #expect(delivered.attachments.map(\.name) == ["shot1.png"])
+
+        // Failed image-only steer restores the attachment back to the composer.
+        steerSession.addAttachments([.image(try png(), name: "shot2.png")])
+        try await waitUntil { !steerSession.isImportingAttachments && steerSession.attachments.count == 1 }
+        steerSession.steer("", attachments: steerSession.attachments)
+        #expect(steerSession.attachments.isEmpty)
+        try await waitUntil { steerSession.pendingSteer == nil }
+        #expect(steerSession.attachments.map(\.name) == ["shot2.png"])
+        #expect(steerSession.composerError != nil)
+        steerSession.cancelTurn()
+        try await waitUntil { steerSession.phase == .ready }
+
+        // 2. Queued prompts carry attached images into the next turn and restore them on cancel/edit.
+        let queueLaunch = ACPConnection.LaunchConfiguration(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", #"""
+        read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}'
+        read -r _
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"queue-media"}}'
+        read -r _
+        /bin/sleep 0.35
+        printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+        read -r queued
+        answer='Queued image received'
+        case "$queued" in *'"method":"session/prompt"'*) ;; *) answer='Missing prompt method' ;; esac
+        case "$queued" in *'"type":"image"'*) ;; *) answer='Missing queued image' ;; esac
+        case "$queued" in *'"Check queued"'*) ;; *) answer='Missing queued text' ;; esac
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-media","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$answer"
+        read -r cancel
+        case "$cancel" in *'"session/cancel"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}' ;; esac
+        read -r _
+        """#], environment: [:], currentDirectory: FileManager.default.temporaryDirectory)
+        let queuePane = Pane(kind: .agentChat)
+        let queueSession = AgentChatSession(
+            paneID: queuePane.id, agent: .cursor, workingDirectory: NSTemporaryDirectory(), defaults: defaults,
+            resolveLaunch: { _, _ in .success(queueLaunch) }, attachmentDirectory: root
+        )
+        defer { queueSession.shutDown() }
+        queueSession.start()
+        try await waitUntil { queueSession.phase == .ready }
+        queueSession.draft = "First turn"
+        queueSession.send()
+        try await waitUntil { queueSession.isTurnRunning }
+
+        queueSession.addAttachments([.image(try png(), name: "queued.png")])
+        try await waitUntil { !queueSession.isImportingAttachments && queueSession.attachments.count == 1 }
+        queueSession.draft = "Check queued"
+        queueSession.queueForNextTurn(queueSession.draft, attachments: queueSession.attachments)
+        #expect(queueSession.draft.isEmpty)
+        #expect(queueSession.attachments.isEmpty)
+        #expect(queueSession.queuedAttachments.map(\.name) == ["queued.png"])
+        queueSession.editQueuedPrompt()
+        #expect(queueSession.queuedPrompt == nil && queueSession.queuedAttachments.isEmpty)
+        #expect(queueSession.draft == "Check queued" && queueSession.attachments.map(\.name) == ["queued.png"])
+        queueSession.queueForNextTurn(queueSession.draft, attachments: queueSession.attachments)
+        try await waitUntil {
+            queueSession.transcript.items.contains { $0.content == .assistant("Queued image received") }
+        }
+        let queuedSent = try #require(queueSession.transcript.items.first { $0.content == .user("Check queued") })
+        #expect(queuedSent.attachments.map(\.name) == ["queued.png"])
+
+        // Cancelled turn restores queued image back into the composer.
+        queueSession.addAttachments([.image(try png(), name: "restore.png")])
+        try await waitUntil { !queueSession.isImportingAttachments && queueSession.attachments.count == 1 }
+        queueSession.queueForNextTurn("After cancel", attachments: queueSession.attachments)
+        queueSession.cancelTurn()
+        try await waitUntil { queueSession.phase == .ready }
+        #expect(queueSession.queuedPrompt == nil && queueSession.queuedAttachments.isEmpty)
+        #expect(queueSession.draft == "After cancel")
+        #expect(queueSession.attachments.map(\.name) == ["restore.png"])
     }
 
     private func png() throws -> Data {

@@ -684,22 +684,28 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         let turnRunning = session.isTurnRunning
         stopButton.isHidden = !(turnRunning || session.hasBackgroundAgents)
         stopButton.update(turnRunning: turnRunning)
-        let hasDraft = !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasDraft = !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.attachments.isEmpty
         let mode: AgentChatSendButton.Mode = !turnRunning ? .send : session.canSteer ? .steer : .queue
-        let enabled = turnRunning ? hasDraft && session.pendingSteer == nil : session.canSend
+        let enabled = turnRunning
+            ? hasDraft && session.pendingSteer == nil && !session.isImportingAttachments && !session.isPreparingPrompt
+            : session.canSend
         sendButton.update(mode: mode, enabled: enabled)
         composer.placeholder = questions.active != nil ? "Or answer in your own words" : !turnRunning ? "Ask anything"
             : session.canSteer ? "Steer the current run…" : "Queue a message for after this turn…"
         composerChip.isHidden = !(turnRunning && session.canSteer)
         if !composerChip.isHidden {
-            composerChip.update(text: "Steering current run", detail: session.pendingSteer.map { redactInline(String($0.prefix(512))) })
+            let detail: String? = session.pendingSteer.map { text in
+                if !text.isEmpty { return redactInline(String(text.prefix(512))) }
+                let count = session.pendingSteerAttachments.count
+                return count == 1 ? "1 attachment" : "\(count) attachments"
+            }
+            composerChip.update(text: "Steering current run", detail: detail)
         }
         autoApproveControl.isHidden = !session.canAutoApprove
         autoApproveControl.update(on: session.isAutoApproveEnabled || session.isConfirmingAutoApprove)
         updateComposerTopRow()
-        let steering = turnRunning && session.canSteer
-        attachmentButton.isEnabled = !session.isImportingAttachments && !session.isPreparingPrompt && !steering
-        attachmentButton.toolTip = steering ? "Attachments can't be sent while steering a running turn" : "Attach photos or videos"
+        attachmentButton.isEnabled = !session.isImportingAttachments && !session.isPreparingPrompt
+        attachmentButton.toolTip = "Attach photos or videos"
     }
 
     private func renderTimeline() {
@@ -726,14 +732,22 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         var captions: [String: String] = [:]
         for key in session.steeredItemKeys { captions[key] = "Sent to running turn" }
         if let pending = session.pendingSteer {
-            let item = AgentChatItem(id: Self.pendingSteerID, content: .user(pending))
+            var hasher = Hasher()
+            hasher.combine(pending)
+            for attachment in session.pendingSteerAttachments { hasher.combine(attachment.id) }
+            var item = AgentChatItem(id: Self.pendingSteerID, content: .user(pending), revision: hasher.finalize())
+            item.attachments = session.pendingSteerAttachments
             rows.append(.user(item))
             captions[item.key] = "Sending to running turn…"
         }
         // A queued prompt waits at the end of the conversation.
         var queuedKey: String?
         if let queued = session.queuedPrompt {
-            let item = AgentChatItem(id: Self.queuedPromptID, content: .user(queued), revision: queued.hashValue)
+            var hasher = Hasher()
+            hasher.combine(queued)
+            for attachment in session.queuedAttachments { hasher.combine(attachment.id) }
+            var item = AgentChatItem(id: Self.queuedPromptID, content: .user(queued), revision: hasher.finalize())
+            item.attachments = session.queuedAttachments
             rows.append(.user(item))
             captions[item.key] = "Queued for after this turn"
             queuedKey = item.key
@@ -904,9 +918,15 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     private func sendDraft() {
         session.draft = composer.string
         if session.isTurnRunning {
+            guard !session.isImportingAttachments, !session.isPreparingPrompt else { return }
             let text = session.draft
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            if session.canSteer { session.steer(text) } else { session.queueForNextTurn(text) }
+            let media = session.attachments
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !media.isEmpty else { return }
+            if session.canSteer {
+                session.steer(text, attachments: media)
+            } else {
+                session.queueForNextTurn(text, attachments: media)
+            }
         } else {
             guard session.phase == .ready else { return }
             session.send()
